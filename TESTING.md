@@ -307,9 +307,13 @@ hand-written input for hardware that machine lacks, and on generated and truncat
 | Reader | Decoder | Captured input |
 |---|---|---|
 | Windows: PDH counters (GPU engines and memory, disks, processors, energy meter, page file, thermal zones), processor times and clocks, memory, disk counters, volume extents, disk model, network table, GPU temperature | `src/metrics/windecode.rs` | `tests/fixtures/windows/*.bin`, Windows 11 (see the README there); thermal zones, an Intel GPU, processor groups and a SATA disk hand-written in the tests |
-| Windows: the process list (`SystemProcessInformation`) | `src/process/windecode.rs` | `tests/fixtures/windows/system_process_information.bin`; a suspended process hand-written |
-| Linux: `/proc` and `/sys` files | `src/metrics/procfs.rs`, `src/process/procfs.rs`, `src/metrics/drm_fdinfo.rs` | text in the tests |
-| macOS: mach CPU ticks, `vm_statistics64`, route messages, IOKit disk and GPU statistics, sysctl values, plists | `src/metrics/mac_parse.rs`, `src/pro/plist.rs` | values and text in the tests |
+| Windows: `GetSystemTimes`, the hard-fault counters (`SystemPerformanceInformation`), a volume's space, the registry's base clock and display driver sizes | `src/metrics/windecode.rs` | `system_times.bin`, `system_performance_information.bin`, `volume_space.bin`, `registry_*.bin`; older drivers' registry values hand-written |
+| Windows: the process list (`SystemProcessInformation`); one process's command line, architecture and creation time | `src/process/windecode.rs` | `tests/fixtures/windows/system_process_information.bin`, `process_*.bin`; a suspended process and 32-bit and ARM processes hand-written |
+| Windows: drivers and services (`EnumServicesStatusExW`, `QueryServiceConfigW`) | `src/pro/drivers/windecode.rs` | `services_drivers.bin`, `service_config_disk.bin` |
+| Windows: battery (`GetSystemPowerStatus`, `SystemBatteryState`, `BatteryInformation`) | `src/pro/power/windecode.rs` | `system_power_status.bin`, `system_battery_state.bin` (no battery); a laptop and the driver's unknown values hand-written |
+| Windows: HWiNFO's shared memory, PawnIO's replies, NVML's answers | `src/metrics/hwinfo.rs`, `src/metrics/pawnio.rs`, `src/metrics/nvml.rs` | none captured (none of them runs on the capturing machine): hand-written in the tests from HWiNFO's, AMD's, Intel's and NVIDIA's documentation |
+| Linux: `/proc` and `/sys` files, DRM fdinfo, `.desktop` entries, os-release, `powerprofilesctl` | `src/metrics/procfs.rs`, `src/process/procfs.rs`, `src/metrics/drm_fdinfo.rs`, `src/pro/sysfmt.rs`, `src/pro/power/parse.rs` | none captured: `tests/fixtures/linux/*.txt` (hand-written in the kernel's layout, or the examples of the kernel's documentation and source) and short inputs in the tests (see the README there) |
+| macOS: mach CPU ticks, `vm_statistics64`, route messages, IOKit disk and GPU statistics, sysctl values, plists, `pmset` | `src/metrics/mac_parse.rs`, `src/pro/plist.rs`, `src/pro/sysfmt.rs`, `src/pro/power/parse.rs` | none captured: `tests/fixtures/macos/launchd_agent.plist` and values and text in the tests, all hand-written (see the README there) |
 
 A captured file holds no personal data: user and machine names, serial numbers, hardware
 addresses, paths with a user name and the names of the user's programs are replaced by neutral
@@ -323,6 +327,18 @@ overflows and never makes the bad value into 0 or a figure outside its range.
 `metrics::windecode::props` and `process::windecode::props` check it with generated input,
 `every_capture_cut_short` with each captured buffer cut at many lengths. The decoders deny
 `unsafe` code, so there is nothing for Miri to check in them; only the system calls use `unsafe`.
+The second part of #244 adds `pro::power::windecode::props`, `pro::drivers::windecode::props`,
+`metrics::pawnio::props` and `metrics::nvml::props`.
+
+Rule 55, in `src/metrics/reading.rs`: a Windows disk that PDH lists without a read or write rate
+has no reading for that rate (a dash on its card, `n/a` in `--dump`, a gap in its graph), never
+0; a grouped figure added up from such disks has none either.
+
+Rule 56, written out at `without_bom` in `src/pro/sysfmt.rs`: a text decoder of the Linux and
+macOS readers reads the same values with a byte order mark, with CRLF line ends, or both, and
+skips a line whose key it does not know (a newer kernel's, or a translated one such as
+`Name[de]`) without losing or replacing a known value. The tests named
+`a_bom_crlf_or_unknown_key_changes_nothing` check it on each decoder's inputs.
 
 On Windows, `decoders_read_what_the_typed_structures_read` decodes this machine's live buffers
 and compares with what the `windows` crate's typed structures read, and `the_offsets_are_the_sdks`
