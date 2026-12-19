@@ -1635,17 +1635,39 @@ mod tests {
         assert_eq!(take_next(&refresh, 1000, 4, Some(ms(0))), Next::In(ms(1000)));
     }
 
+    /// Numbered empty samples at once: the sampler's scheduling without the live system, whose
+    /// first readings can take seconds on a loaded machine. The waits below are for the sample
+    /// that is due; their limits are far above what a loaded machine needs and only catch a
+    /// sampler that never takes it.
+    struct Counting(u64);
+
+    impl Source for Counting {
+        fn now(&mut self) -> Duration {
+            sample_time::now()
+        }
+        fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+            self.0 += 1;
+            (Snapshot { seq: self.0, ..Default::default() }, Vec::new())
+        }
+    }
+
+    fn counting(interval: Option<Duration>, on_sample: impl Fn(&Snapshot, &[ProcessRow]) + Send + 'static) -> Sampler {
+        Sampler::start_with(interval, 8, || Counting(0), on_sample)
+    }
+
     /// A paused sampler takes its first sample and then sleeps; a refresh and a new interval wake
     /// it at once instead of after its long wait (#194).
     #[test]
     fn a_sleeping_sampler_wakes_for_a_refresh_and_a_new_interval() {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
-        let s = Sampler::start(None, 8, move |snap, _| {
+        let s = counting(None, move |snap, _| {
             let _ = tx.lock().map(|t| t.send(snap.seq));
         });
         let wait = Duration::from_secs(20);
         assert_eq!(rx.recv_timeout(wait), Ok(1), "the first sample");
+        // Time for a wrong sampler to take another; a right one never does, so this cannot fail
+        // on a slow machine.
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "paused: no more");
         s.refresh();
         assert_eq!(rx.recv_timeout(wait), Ok(2), "woken by a refresh");
@@ -1662,7 +1684,7 @@ mod tests {
     fn samples_carry_their_time_on_the_rates_clock() {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
-        let s = Sampler::start(Some(Duration::from_millis(50)), 8, move |snap, _| {
+        let s = counting(Some(Duration::from_millis(50)), move |snap, _| {
             let _ = tx.lock().map(|t| t.send(snap.rate_secs));
         });
         let ts: Vec<f64> = (0..5).map(|_| rx.recv_timeout(Duration::from_secs(20)).expect("a sample")).collect();
@@ -1679,7 +1701,7 @@ mod tests {
         for interval in [Some(Duration::from_millis(50)), None, Some(Duration::from_secs(3600))] {
             let (tx, rx) = std::sync::mpsc::channel::<u64>();
             let tx = Mutex::new(tx);
-            let s = Sampler::start(interval, 8, move |snap, _| {
+            let s = counting(interval, move |snap, _| {
                 let _ = tx.lock().map(|t| t.send(snap.seq));
             });
             assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(1), "{interval:?}: the first sample");

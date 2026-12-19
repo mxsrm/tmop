@@ -271,7 +271,13 @@ impl TempFile {
     fn write(path: &Path, bytes: &[u8]) -> Result<TempFile, String> {
         let dir = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = TempFile(dir.join(format!(".{name}.tmop-{}.tmp", std::process::id())), false);
+        // A name of its own for every write, not only for this process: the temporary file of
+        // the write before may still be there for a moment (on Windows a virus scanner or the
+        // search indexer that has it open can keep it from being removed), and must not stop
+        // this one.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = TempFile(dir.join(format!(".{name}.tmop-{}-{n}.tmp", std::process::id())), false);
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp.0).map_err(|e| format!("could not create {}: {e}", tmp.0.display()))?;
         f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("could not write {}: {e}", tmp.0.display()))?;
@@ -654,6 +660,43 @@ mod tests {
         assert!(parse(&std::fs::read(&p).unwrap()).hidden);
         create_file(&root.join("b.desktop"), b"new").unwrap();
         assert_eq!(names(&root), ["a.desktop", "b.desktop"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each write has a temporary file of its own name, so one left behind by the write before
+    /// does not stop the next.
+    #[test]
+    fn every_write_has_its_own_temporary_file() {
+        let root = temp("names");
+        let p = root.join("a.desktop");
+        let (a, b) = (TempFile::write(&p, b"a").unwrap(), TempFile::write(&p, b"b").unwrap());
+        assert_ne!(a.0, b.0);
+        assert!(a.0.parent() == Some(root.as_path()) && b.0.parent() == Some(root.as_path()), "next to the file");
+        drop((a, b));
+        assert!(names(&root).is_empty(), "both removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows: another program holds the temporary file of a write open without delete sharing
+    /// (as a virus scanner may right after it was written), so it cannot be removed at once.
+    /// The next write on the same file still goes through (#283: `xdg_edited_copy_is_kept`
+    /// failed once, a disable followed at once by an enable of the same file).
+    #[cfg(windows)]
+    #[test]
+    fn a_held_temporary_file_does_not_stop_the_next_write() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("held");
+        let p = root.join("a.desktop");
+        std::fs::write(&p, "[Desktop Entry]\nName=A\n").unwrap();
+        let first = TempFile::write(&p, b"x").unwrap();
+        // FILE_SHARE_READ only: no delete sharing.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&first.0).unwrap();
+        let stuck = first.0.clone();
+        drop(first);
+        assert!(stuck.exists(), "the held file could not be removed");
+        replace_file(&p, b"[Desktop Entry]\nName=B\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[Desktop Entry]\nName=B\n");
+        drop(held);
         let _ = std::fs::remove_dir_all(&root);
     }
 

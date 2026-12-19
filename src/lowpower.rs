@@ -149,6 +149,46 @@ fn next_state(last: u8, now: Source) -> u8 {
     }
 }
 
+/// How long the watch sleeps while it is not wanted, unless woken: only a safety net, a wake
+/// that finds it still not wanted reads nothing.
+const IDLE_WAIT: Duration = Duration::from_secs(3600);
+
+/// What the watch thread does next ([`next_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The watch was dropped: end the thread.
+    Stop,
+    /// Read the power source now.
+    Read,
+    /// Sleep this long (or until woken), then look again.
+    Wait(Duration),
+}
+
+/// What the watch does next: `stop`, `poke` (the option was just switched on) and `wanted` are
+/// its flags, `since_read` the time since it last read the source, `every` its period. Not
+/// wanted, it never reads on its own; wanted, it reads once `every` has passed since the last
+/// reading, so a wake before then (a spurious one included) only waits again for the rest.
+fn next_step(stop: bool, poke: bool, wanted: bool, since_read: Duration, every: Duration) -> Step {
+    if stop {
+        return Step::Stop;
+    }
+    if poke {
+        return Step::Read;
+    }
+    if !wanted {
+        return Step::Wait(IDLE_WAIT);
+    }
+    match every.checked_sub(since_read) {
+        Some(wait) if !wait.is_zero() => Step::Wait(wait),
+        _ => Step::Read,
+    }
+}
+
+/// Whether switching the option from `was` to `now` reads the source at once: only off to on.
+fn pokes(was: bool, now: bool) -> bool {
+    !was && now
+}
+
 impl BatteryWatch {
     /// Starts the watch; `changed` runs on its thread when the source changes (a repaint).
     pub fn start(read: impl Fn() -> Source + Send + 'static, changed: impl Fn() + Send + 'static) -> Self {
@@ -161,6 +201,7 @@ impl BatteryWatch {
         let w = shared.clone();
         let spawned = std::thread::Builder::new().name("tmop-battery".into()).spawn(move || {
             let first = read();
+            let mut read_at = std::time::Instant::now();
             w.state.store(code(first), Ordering::Relaxed);
             changed();
             if first == Source::NoBattery {
@@ -168,22 +209,22 @@ impl BatteryWatch {
             }
             loop {
                 {
+                    // The flags are checked and the wait begun under the lock `wake` takes, so a
+                    // change made meanwhile is not missed.
                     let held = w.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !w.stop.load(Ordering::Relaxed) && !w.poke.load(Ordering::Relaxed) {
-                        // Not wanted: sleep until asked (the hour is only a safety net).
-                        let wait = if w.wanted.load(Ordering::Relaxed) { every } else { Duration::from_secs(3600) };
-                        let _ = w.cv.wait_timeout(held, wait);
+                    let (stop, poke, wanted) = (w.stop.load(Ordering::Relaxed), w.poke.load(Ordering::Relaxed), w.wanted.load(Ordering::Relaxed));
+                    match next_step(stop, poke, wanted, read_at.elapsed(), every) {
+                        Step::Stop => return,
+                        Step::Wait(wait) => {
+                            let _ = w.cv.wait_timeout(held, wait);
+                            continue;
+                        }
+                        Step::Read => w.poke.store(false, Ordering::Relaxed),
                     }
-                }
-                if w.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let poked = w.poke.swap(false, Ordering::Relaxed);
-                if !poked && !w.wanted.load(Ordering::Relaxed) {
-                    continue;
                 }
                 let last = w.state.load(Ordering::Relaxed);
                 let now = next_state(last, read());
+                read_at = std::time::Instant::now();
                 if now != last {
                     w.state.store(now, Ordering::Relaxed);
                     changed();
@@ -199,7 +240,7 @@ impl BatteryWatch {
     /// Whether the power source is looked at again (the battery option is on). Switching it on
     /// reads the source at once.
     pub fn set_wanted(&self, on: bool) {
-        if self.shared.wanted.swap(on, Ordering::Relaxed) != on && on {
+        if pokes(self.shared.wanted.swap(on, Ordering::Relaxed), on) {
             self.shared.poke.store(true, Ordering::Relaxed);
             self.shared.wake();
         }
@@ -305,69 +346,137 @@ mod tests {
         assert!(tooltip(Why::Setting, None, false).contains("paused"));
     }
 
+    /// The watch's decisions, without a thread or a clock: the end wins, a switch to on reads at
+    /// once, not wanted it never reads on its own, wanted it reads once a period has passed since
+    /// the last reading and a wake before then only waits for the rest.
     #[test]
-    fn the_watch_reports_what_it_read() {
-        fn wait(w: &BatteryWatch, f: impl Fn(&BatteryWatch) -> bool) -> bool {
-            (0..200).any(|_| {
-                std::thread::sleep(Duration::from_millis(10));
-                f(w)
-            })
-        }
-        let w = BatteryWatch::start(|| Source::Battery, || {});
-        assert!(wait(&w, |w| w.on_battery() && w.has_battery()));
-        let w = BatteryWatch::start(|| Source::Mains, || {});
-        assert!(wait(&w, |w| w.has_battery()) && !w.on_battery());
-        let w = BatteryWatch::start(|| Source::NoBattery, || {});
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!w.has_battery() && !w.on_battery());
+    fn the_watch_reads_when_switched_on_or_due_and_never_unwanted() {
+        let ms = Duration::from_millis;
+        let every = ms(30_000);
+        assert_eq!(next_step(true, true, true, ms(0), every), Step::Stop, "the end wins");
+        assert_eq!(next_step(true, false, false, ms(0), every), Step::Stop);
+        assert_eq!(next_step(false, true, false, ms(0), every), Step::Read, "switched on: at once");
+        assert_eq!(next_step(false, true, true, ms(5), every), Step::Read, "also right after a reading");
+        assert_eq!(next_step(false, false, false, ms(0), every), Step::Wait(IDLE_WAIT), "not wanted: never on its own");
+        assert_eq!(next_step(false, false, false, ms(999_999), every), Step::Wait(IDLE_WAIT), "however long ago");
+        assert_eq!(next_step(false, false, true, ms(0), every), Step::Wait(every));
+        assert_eq!(next_step(false, false, true, ms(12_000), every), Step::Wait(ms(18_000)), "woken early: waits for the rest");
+        assert_eq!(next_step(false, false, true, every, every), Step::Read, "due");
+        assert_eq!(next_step(false, false, true, ms(45_000), every), Step::Read, "overdue");
     }
 
-    /// A source the test sets, and how often it was read.
-    fn scripted(first: Source) -> (Arc<AtomicU8>, Arc<std::sync::atomic::AtomicUsize>, impl Fn() -> Source + Send + 'static) {
+    #[test]
+    fn only_switching_the_option_on_reads_at_once() {
+        assert!(pokes(false, true));
+        assert!(!pokes(true, true), "already on");
+        assert!(!pokes(true, false) && !pokes(false, false));
+    }
+
+    // The tests below run the real watch thread. They wait for what the thread reports (a change,
+    // its end) instead of sleeping a set time, with a limit far above what a loaded machine needs:
+    // it only has to catch a watch that never does what is waited for.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// A source the test sets, how often it was read, the changes the watch reports and the end of
+    /// its thread (the thread owns `read`, which holds the sender of `ended`).
+    struct Script {
+        now: Arc<AtomicU8>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        changes: std::sync::mpsc::Receiver<()>,
+        ended: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Script {
+        fn set(&self, s: Source) {
+            self.now.store(code(s), Ordering::Relaxed);
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        /// Waits until the watch reports a change; it stores the new state before.
+        fn changed(&self, what: &str) {
+            if let Err(e) = self.changes.recv_timeout(PATIENCE) {
+                panic!("{what}: no change reported ({e})");
+            }
+        }
+
+        /// Waits until the watch thread has ended.
+        fn ended(&self, what: &str) {
+            match self.ended.recv_timeout(PATIENCE) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                other => panic!("{what}: the thread did not end ({other:?})"),
+            }
+        }
+    }
+
+    /// Starts a watch with period `every` on a source that reads `first` until the test sets another.
+    fn scripted(first: Source, every: Duration) -> (BatteryWatch, Script) {
         let now = Arc::new(AtomicU8::new(code(first)));
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (change_tx, changes) = std::sync::mpsc::channel();
+        let (alive, ended) = std::sync::mpsc::channel::<()>();
         let (n, r) = (now.clone(), reads.clone());
         let read = move || {
-            r.fetch_add(1, Ordering::Relaxed);
-            match n.load(Ordering::Relaxed) {
+            let _alive = &alive;
+            let s = match n.load(Ordering::Relaxed) {
                 1 => Source::NoBattery,
                 2 => Source::Mains,
                 _ => Source::Battery,
-            }
+            };
+            r.fetch_add(1, Ordering::Relaxed);
+            s
         };
-        (now, reads, read)
+        let changed = move || {
+            let _ = change_tx.send(());
+        };
+        (BatteryWatch::start_every(read, every, changed), Script { now, reads, changes, ended })
     }
 
-    fn until(f: impl Fn() -> bool) -> bool {
-        (0..300).any(|_| {
-            std::thread::sleep(Duration::from_millis(10));
-            f()
-        })
+    /// Polls `f` until it holds; fails after [`PATIENCE`].
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + PATIENCE;
+        while !f() {
+            assert!(std::time::Instant::now() < until, "{what}: not within {PATIENCE:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_watch_reports_what_it_read() {
+        for (source, has, on) in [(Source::Battery, true, true), (Source::Mains, true, false), (Source::NoBattery, false, false)] {
+            let (w, s) = scripted(source, BATTERY_EVERY);
+            s.changed("the first look");
+            assert_eq!((w.has_battery(), w.on_battery()), (has, on), "{source:?}");
+        }
     }
 
     /// The source changes over time: mains, battery, a moment of "no battery" (kept as it was),
     /// mains again. Only the first look ends the watch when it finds no battery.
     #[test]
     fn the_watch_follows_the_source_and_rides_out_a_missing_battery() {
-        let (now, reads, read) = scripted(Source::Mains);
-        let w = BatteryWatch::start_every(read, Duration::from_millis(20), || {});
+        let (w, s) = scripted(Source::Mains, Duration::from_millis(20));
         w.set_wanted(true);
-        assert!(until(|| w.has_battery() && !w.on_battery()), "mains");
-        now.store(code(Source::Battery), Ordering::Relaxed);
-        assert!(until(|| w.on_battery()), "unplugged");
-        now.store(code(Source::NoBattery), Ordering::Relaxed);
-        let seen = reads.load(Ordering::Relaxed);
-        assert!(until(|| reads.load(Ordering::Relaxed) >= seen + 3), "still reading");
+        s.changed("the first look");
+        assert!(w.has_battery() && !w.on_battery(), "mains");
+        s.set(Source::Battery);
+        s.changed("unplugged");
+        assert!(w.on_battery());
+        s.set(Source::NoBattery);
+        let seen = s.reads();
+        eventually("still reading", || s.reads() >= seen + 3);
         assert!(w.on_battery() && w.has_battery(), "a later 'no battery' keeps the last state");
-        now.store(code(Source::Mains), Ordering::Relaxed);
-        assert!(until(|| !w.on_battery()), "plugged in again after the gap");
-        assert!(w.has_battery());
+        s.set(Source::Mains);
+        s.changed("plugged in again after the gap");
+        assert!(!w.on_battery() && w.has_battery());
+        drop(w);
+        s.ended("dropping the watch ends its thread");
 
-        let (_, reads, read) = scripted(Source::NoBattery);
-        let w = BatteryWatch::start_every(read, Duration::from_millis(20), || {});
+        let (w, s) = scripted(Source::NoBattery, Duration::from_millis(20));
         w.set_wanted(true);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(reads.load(Ordering::Relaxed), 1, "no battery at the first look: the watch ends");
+        s.ended("no battery at the first look: the watch ends");
+        assert_eq!(s.reads(), 1, "read once");
         assert!(!w.has_battery());
     }
 
@@ -375,19 +484,23 @@ mod tests {
     /// watch does not read at all.
     #[test]
     fn switching_the_option_on_reads_at_once() {
-        let (now, reads, read) = scripted(Source::Mains);
-        let w = BatteryWatch::start_every(read, Duration::from_secs(3600), || {});
-        assert!(until(|| reads.load(Ordering::Relaxed) == 1), "the first look");
-        now.store(code(Source::Battery), Ordering::Relaxed);
+        let (w, s) = scripted(Source::Mains, Duration::from_secs(3600));
+        s.changed("the first look");
+        s.set(Source::Battery);
+        // Time for a wrong watch to read; a right one never does, so this cannot fail on a slow
+        // machine (`the_watch_reads_when_switched_on_or_due_and_never_unwanted` pins the rule).
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(reads.load(Ordering::Relaxed), 1, "not wanted: no reads");
+        assert_eq!(s.reads(), 1, "not wanted: no reads");
         assert!(!w.on_battery());
         w.set_wanted(true);
-        assert!(until(|| w.on_battery()), "read at once when switched on");
-        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        s.changed("read at once when switched on");
+        assert!(w.on_battery());
+        assert_eq!(s.reads(), 2);
         w.set_wanted(true);
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(reads.load(Ordering::Relaxed), 2, "only a switch from off to on reads at once");
+        assert_eq!(s.reads(), 2, "only a switch from off to on reads at once");
+        drop(w);
+        s.ended("dropping the watch ends its thread, also while it waits");
     }
 
     /// A settings save while the mode is on writes what the user set, not the effective values:
