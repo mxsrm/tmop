@@ -140,6 +140,34 @@ pub fn plausible(c: f32) -> bool {
     c.is_finite() && (-20.0..=150.0).contains(&c)
 }
 
+/// The value of a module function's reply (`got` bytes of its 8-byte output): the u64 it wrote,
+/// or a failure when it wrote less (rule 53: no reading, never 0).
+pub fn reply_value(name: &str, reply: &[u8]) -> Result<u64, Error> {
+    reply.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or_else(|| Error::Failed(format!("{name} returned no value")))
+}
+
+/// The temperature of a sensor register as (label, °C): the AMD `THM_TCON_CUR_TMP` value or the
+/// Intel `IA32_PACKAGE_THERM_STATUS` value. A register of 0 on AMD (what k10temp treats as a
+/// failed read; it would read 0 °C) and a reading outside [`plausible`] are failures, not
+/// readings.
+pub fn decode_reading(cpu: Cpu, value: u64, brand: &str, tjmax: f32) -> Result<(String, f32), Error> {
+    let reading = match cpu {
+        Cpu::AmdZen => {
+            let reg = value as u32;
+            if reg == 0 {
+                return Err(Error::Failed("sensor register reads 0".into()));
+            }
+            amd_reading(reg, brand)
+        }
+        Cpu::IntelPackage => ("CPU Package".into(), intel_package(value, tjmax)),
+    };
+    if plausible(reading.1) {
+        Ok(reading)
+    } else {
+        Err(Error::Failed(format!("implausible reading ({:.1} \u{b0}C)", reading.1)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// No PawnIO device: the driver is not installed (or not running).
@@ -261,7 +289,7 @@ mod sys {
             let n = name.len().min(FN_NAME_LENGTH - 1);
             buf[..n].copy_from_slice(&name.as_bytes()[..n]);
             buf[FN_NAME_LENGTH..].copy_from_slice(&input.to_le_bytes());
-            let mut out = 0u64;
+            let mut out = [0u8; 8];
             let mut got = 0u32;
             unsafe {
                 DeviceIoControl(
@@ -269,7 +297,7 @@ mod sys {
                     IOCTL_PIO_EXECUTE_FN,
                     Some(buf.as_ptr().cast()),
                     buf.len() as u32,
-                    Some((&mut out as *mut u64).cast()),
+                    Some(out.as_mut_ptr().cast()),
                     8,
                     Some(&mut got),
                     None,
@@ -279,15 +307,12 @@ mod sys {
                 Error::Failed(code) => Error::Failed(format!("{name} failed ({code})")),
                 other => other,
             })?;
-            if got < 8 {
-                return Err(Error::Failed(format!("{name} returned no value")));
-            }
-            Ok(out)
+            reply_value(name, &out[..(got as usize).min(out.len())])
         }
 
         /// (label, °C); `Ok(None)` when another monitor held the PCI mutex for too long.
         pub fn read(&self) -> Result<Option<(String, f32)>, Error> {
-            let reading = match self.cpu {
+            let value = match self.cpu {
                 Cpu::AmdZen => {
                     let locked = match &self.pci_mutex {
                         Some(m) => match unsafe { WaitForSingleObject(m.0, 10) }.0 {
@@ -304,20 +329,11 @@ mod sys {
                             }
                         }
                     }
-                    let reg = reg? as u32;
-                    // What k10temp treats as a failed read; it would show as 0 °C.
-                    if reg == 0 {
-                        return Err(Error::Failed("sensor register reads 0".into()));
-                    }
-                    amd_reading(reg, &self.brand)
+                    reg?
                 }
-                Cpu::IntelPackage => ("CPU Package".into(), intel_package(self.execute1("ioctl_read_msr", MSR_IA32_PACKAGE_THERM_STATUS as u64)?, self.tjmax)),
+                Cpu::IntelPackage => self.execute1("ioctl_read_msr", MSR_IA32_PACKAGE_THERM_STATUS as u64)?,
             };
-            if plausible(reading.1) {
-                Ok(Some(reading))
-            } else {
-                Err(Error::Failed(format!("implausible reading ({:.1} \u{b0}C)", reading.1)))
-            }
+            decode_reading(self.cpu, value, &self.brand, self.tjmax).map(Some)
         }
     }
 
@@ -428,9 +444,54 @@ mod tests {
         assert_eq!(intel_package(0x8800_0000 | (38 << 16), 100.0), 62.0);
     }
 
+    /// Module replies and register values hand-written from AMD's and Intel's register
+    /// descriptions (no driver is asked; PawnIO is not installed on the capturing machine): a
+    /// reply cut short, an AMD register of 0, all ones (something is off), a normal reading on
+    /// each; an Intel readout at TjMax (0 °C below it).
+    #[test]
+    fn replies_and_registers_hand_written() {
+        assert_eq!(reply_value("f", &42u64.to_le_bytes()), Ok(42));
+        assert_eq!(reply_value("f", &[1, 2, 3]), Err(Error::Failed("f returned no value".into())));
+        assert_eq!(reply_value("f", &[]), Err(Error::Failed("f returned no value".into())));
+        let amd = |reg: u32| decode_reading(Cpu::AmdZen, reg as u64, "Example CPU", 100.0);
+        assert_eq!(amd((8 * 61 + 2) << 21), Ok(("CPU (Tctl/Tdie)".into(), 61.25)));
+        assert_eq!(amd(0), Err(Error::Failed("sensor register reads 0".into())));
+        assert!(amd(u32::MAX).is_err(), "all ones: implausible");
+        let intel = |status: u64| decode_reading(Cpu::IntelPackage, status, "", 100.0);
+        assert_eq!(intel(0x8800_0000 | (38 << 16)), Ok(("CPU Package".into(), 62.0)));
+        assert_eq!(intel(0x8800_0000), Ok(("CPU Package".into(), 100.0)));
+        assert!(decode_reading(Cpu::IntelPackage, 0, "", 255.0).is_err(), "a TjMax that is no temperature");
+    }
+
     #[test]
     fn plausible_range() {
         assert!(plausible(45.0) && plausible(-5.0));
         assert!(!plausible(255.875) && !plausible(f32::NAN) && !plausible(-49.0));
+    }
+}
+
+#[cfg(test)]
+mod props {
+    //! Rule 53 for PawnIO's replies: any reply bytes and any register value give a plausible
+    //! reading or a failure, never a panic and never a figure outside [`plausible`]'s range. Run
+    //! by `scripts/property-tests.sh` with the other `props` modules.
+
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::metrics::props::config(256))]
+
+        #[test]
+        fn readings_of_any_reply(reply in proptest::collection::vec(any::<u8>(), 0..12), target in any::<u64>(), amd in any::<bool>()) {
+            let value = reply_value("f", &reply);
+            prop_assert_eq!(value.is_ok(), reply.len() >= 8);
+            let cpu = if amd { Cpu::AmdZen } else { Cpu::IntelPackage };
+            if let Ok(v) = value {
+                if let Ok((_, c)) = decode_reading(cpu, v, "Example CPU", intel_tjmax(target)) {
+                    prop_assert!(plausible(c), "{}", c);
+                }
+            }
+        }
     }
 }

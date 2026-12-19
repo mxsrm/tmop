@@ -8,6 +8,7 @@
 pub mod control;
 mod linux;
 mod macos;
+pub(crate) mod windecode;
 
 use crate::platform::{Os, OS};
 
@@ -213,8 +214,8 @@ pub fn read(kind: Kind) -> Result<Vec<Service>, String> {
     use super::winutil::wide;
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
-        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, ENUM_SERVICE_STATE, ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE,
-        QUERY_SERVICE_CONFIGW, SC_ENUM_TYPE, SC_HANDLE,
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, ENUM_SERVICE_STATE, ENUM_SERVICE_TYPE, QUERY_SERVICE_CONFIGW,
+        SC_ENUM_TYPE, SC_HANDLE,
     };
 
     struct H(SC_HANDLE);
@@ -247,24 +248,19 @@ pub fn read(kind: Kind) -> Result<Vec<Service>, String> {
     // SAFETY: the buffer is larger than the size the API asked for.
     unsafe { EnumServicesStatusExW(scm.0, SC_ENUM_TYPE(0), ENUM_SERVICE_TYPE(types), ENUM_SERVICE_STATE(3), Some(bytes), &mut needed, &mut count, Some(&mut resume), PCWSTR::null()) }
         .map_err(|e| format!("EnumServicesStatusEx: {e}"))?;
-    let items = buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
     let mut out = Vec::with_capacity(count as usize);
     let mut cfg_buf = vec![0u64; 8192 / 8];
-    for i in 0..count as usize {
-        // SAFETY: `count` entries were written at the start of the buffer.
-        let it = unsafe { &*items.add(i) };
-        let name = unsafe { it.lpServiceName.to_string() }.unwrap_or_default();
-        let display = unsafe { it.lpDisplayName.to_string() }.unwrap_or_default();
-        let st = &it.ServiceStatusProcess;
+    for it in windecode::decode_services(bytes, buf.as_ptr() as usize, count as usize) {
+        let name = it.name;
         let mut svc = Service {
             name: name.clone(),
-            display,
-            state: state_name(st.dwCurrentState.0),
-            running: st.dwCurrentState.0 == 4,
+            display: it.display,
+            state: state_name(it.state),
+            running: it.state == 4,
             start: "Unknown".into(),
-            kind: kind_name(st.dwServiceType.0).into(),
-            pid: st.dwProcessId,
-            control: if kind == Kind::Services { control::Control::Scm { accepted: st.dwControlsAccepted } } else { control::Control::None },
+            kind: kind_name(it.service_type).into(),
+            pid: it.pid,
+            control: if kind == Kind::Services { control::Control::Scm { accepted: it.controls_accepted } } else { control::Control::None },
             ..Default::default()
         };
         let wname = wide(&name);
@@ -277,10 +273,12 @@ pub fn read(kind: Kind) -> Result<Vec<Service>, String> {
                 cfg_buf = vec![0u64; need as usize / 8 + 1];
                 ok = unsafe { QueryServiceConfigW(h.0, Some(cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW), (cfg_buf.len() * 8) as u32, &mut need) }.is_ok();
             }
-            if ok {
-                let cfg = unsafe { &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
-                svc.start = start_name(cfg.dwStartType.0).into();
-                let raw = unsafe { cfg.lpBinaryPathName.to_string() }.unwrap_or_default();
+            let config = ok.then(|| {
+                let cfg_bytes: Vec<u8> = cfg_buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                windecode::decode_service_config(&cfg_bytes, cfg_buf.as_ptr() as usize)
+            });
+            if let Some((start, raw)) = config.flatten() {
+                svc.start = start_name(start).into();
                 svc.path = if raw.is_empty() && kind == Kind::Drivers {
                     format!(r"{}\System32\drivers\{name}.sys", crate::platform::system_root())
                 } else {
@@ -378,6 +376,50 @@ pub fn file_version(_path: &str) -> Option<FileVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes this machine's kernel driver list and the configuration of the `disk` driver as
+    /// fixtures (#244), scrubbed by `windecode::fixture` (only drivers that ship with Windows keep
+    /// their names, three others renamed, display names and the configuration's other strings
+    /// left out, pointers rebased). Not run by `cargo test`; to capture again (Windows, not
+    /// elevated):
+    ///
+    /// ```sh
+    /// TMOP_CAPTURE_FIXTURES=tests/fixtures/windows cargo test --lib -- --ignored --exact pro::drivers::tests::capture_driver_fixtures
+    /// ```
+    ///
+    /// Read the files before committing them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes fixture files; run by hand to capture them again"]
+    fn capture_driver_fixtures() {
+        use super::windecode::fixture::{scrub_service_config, scrub_services};
+        use crate::metrics::windecode::fixture::{write, NEUTRAL_BASE};
+        use crate::pro::winutil::wide;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Services::{EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, ENUM_SERVICE_STATE, ENUM_SERVICE_TYPE, QUERY_SERVICE_CONFIGW, SC_ENUM_TYPE};
+        let dir = std::path::PathBuf::from(std::env::var("TMOP_CAPTURE_FIXTURES").expect("TMOP_CAPTURE_FIXTURES names the output folder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), 0x1 | 0x4) }.unwrap();
+        let (mut needed, mut count, mut resume) = (0u32, 0u32, 0u32);
+        let _ = unsafe { EnumServicesStatusExW(scm, SC_ENUM_TYPE(0), ENUM_SERVICE_TYPE(0x0B), ENUM_SERVICE_STATE(3), None, &mut needed, &mut count, Some(&mut resume), PCWSTR::null()) };
+        let mut buf = vec![0u64; (needed as usize + 64 * 1024) / 8];
+        let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 8) };
+        resume = 0;
+        unsafe { EnumServicesStatusExW(scm, SC_ENUM_TYPE(0), ENUM_SERVICE_TYPE(0x0B), ENUM_SERVICE_STATE(3), Some(bytes), &mut needed, &mut count, Some(&mut resume), PCWSTR::null()) }.unwrap();
+        let (list, n) = scrub_services(bytes, buf.as_ptr() as usize, count as usize, NEUTRAL_BASE);
+        std::fs::write(dir.join("services_drivers.bin"), write(NEUTRAL_BASE, n, &list)).unwrap();
+        let h = unsafe { OpenServiceW(scm, PCWSTR(wide("disk").as_ptr()), 0x1) }.unwrap();
+        let mut cfg = vec![0u64; 8192 / 8];
+        let mut need = 0u32;
+        unsafe { QueryServiceConfigW(h, Some(cfg.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()), (cfg.len() * 8) as u32, &mut need) }.unwrap();
+        let cfg_bytes: Vec<u8> = cfg.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        std::fs::write(dir.join("service_config_disk.bin"), write(NEUTRAL_BASE, 0, &scrub_service_config(&cfg_bytes, cfg.as_ptr() as usize, NEUTRAL_BASE))).unwrap();
+        unsafe {
+            let _ = windows::Win32::System::Services::CloseServiceHandle(h);
+            let _ = windows::Win32::System::Services::CloseServiceHandle(scm);
+        }
+        println!("{:?}", super::windecode::decode_services(&list, NEUTRAL_BASE, n).iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn image_paths() {

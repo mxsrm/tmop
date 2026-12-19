@@ -9,6 +9,9 @@
 //! record's `NextEntryOffset` leads to the next one; 0 ends the chain. The walk reads only inside
 //! the buffer, ends at an offset of 0, at a record that does not fit and after
 //! [`MAX_RECORDS`] records, so no input makes it loop without end.
+//!
+//! Below the list, the replies of the queries about one process (its command line, architecture
+//! and creation time), decoded the same way (#244, second part).
 
 #![cfg_attr(not(windows), allow(dead_code))]
 // The decoders read bytes with safe slicing only, so Miri has nothing to find in them (#244).
@@ -178,6 +181,61 @@ impl Iterator for Records<'_> {
         }
         Some(rec)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One process's details (the Details columns, `resolve_identity` and `open_same` in `win.rs`)
+
+/// `UNICODE_STRING` on 64-bit Windows: `Length` (bytes, u16) at 0, `MaximumLength` at 2, the
+/// pointer to the text at 8.
+pub(crate) const UNICODE_STRING: usize = 16;
+
+/// The command line of a `NtQueryInformationProcess(ProcessCommandLineInformation)` reply: a
+/// `UNICODE_STRING` whose text follows it in the same buffer, which the system filled at address
+/// `base`. No reading when it is empty (also a length of one byte), or its text is not wholly inside the buffer (rule 53).
+pub fn decode_command_line(buf: &[u8], base: usize) -> Option<String> {
+    if buf.len() < UNICODE_STRING {
+        return None;
+    }
+    let len = u16_at(buf, 0)? as usize;
+    let ptr = u64_at(buf, 8)? as usize;
+    let start = ptr.checked_sub(base)?;
+    let text = buf.get(start..start.checked_add(len)?)?;
+    Some(utf16_lossy(text)).filter(|s| !s.is_empty())
+}
+
+/// `IMAGE_FILE_MACHINE_*` values of `IsWow64Process2`.
+pub(crate) const MACHINE_UNKNOWN: u16 = 0;
+pub(crate) const MACHINE_I386: u16 = 0x014c;
+pub(crate) const MACHINE_ARMNT: u16 = 0x01c4;
+pub(crate) const MACHINE_AMD64: u16 = 0x8664;
+pub(crate) const MACHINE_ARM64: u16 = 0xAA64;
+
+/// A process's architecture from `IsWow64Process2`'s two answers, as 4 bytes (the process's
+/// machine, then the native one, u16 each): the process's own when it runs emulated (WOW64), else
+/// the machine's. "" for a machine TMOP does not name, or a reply cut short.
+pub fn decode_architecture(b: &[u8]) -> &'static str {
+    let (Some(process), Some(native)) = (u16_at(b, 0), u16_at(b, 2)) else { return "" };
+    match if process == MACHINE_UNKNOWN { native } else { process } {
+        MACHINE_AMD64 => "x64",
+        MACHINE_I386 => "x86",
+        MACHINE_ARM64 => "ARM64",
+        MACHINE_ARMNT => "ARM",
+        _ => "",
+    }
+}
+
+/// `GetProcessTimes`' four FILETIMEs (creation, exit, kernel, user; 32 bytes).
+pub(crate) const PROCESS_TIMES: usize = 32;
+
+/// The creation time of `GetProcessTimes`' reply, in the units of `ProcessRow::create_time` (100
+/// ns since 1601, as the process list gives it). No reading for a reply cut short, or a time that
+/// does not fit an `i64` (the list's field is signed; rule 53).
+pub fn decode_creation_time(b: &[u8]) -> Option<i64> {
+    if b.len() < PROCESS_TIMES {
+        return None;
+    }
+    i64::try_from(u64_at(b, 0)?).ok()
 }
 
 #[cfg(test)]

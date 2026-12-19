@@ -392,36 +392,7 @@ fn xml_value(toks: &[Tok<'_>], i: &mut usize, depth: usize) -> Option<Value> {
 mod tests {
     use super::*;
 
-    const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.example.agent</string>
-	<!-- a comment -->
-	<key>ProgramArguments</key>
-	<array>
-		<string>/usr/local/bin/agent</string>
-		<string>--flag &amp; &lt;x&gt; &#x41;</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>Disabled</key>
-	<false/>
-	<key>KeepAlive</key>
-	<dict>
-		<key>SuccessfulExit</key>
-		<false/>
-	</dict>
-	<key>Nice</key>
-	<integer>-5</integer>
-	<key>Empty</key>
-	<string></string>
-	<key>Blob</key>
-	<data>AAEC</data>
-</dict>
-</plist>
-"#;
+    const XML: &str = include_str!("../../tests/fixtures/macos/launchd_agent.plist");
 
     #[test]
     fn reads_xml() {
@@ -517,5 +488,14 @@ mod tests {
         // A little sharing (a key used by several dicts) is fine.
         let shared = bplist(&[vec![0xA2, 1, 1], vec![0xD1, 2, 3], ascii("Label"), ascii("x")]);
         assert_eq!(parse(&shared).and_then(|v| v.as_array().map(|a| a.len())), Some(2));
+    }
+
+    /// Rule 56 (#244): the XML plist reads the same with a byte order mark, with CRLF line ends,
+    /// and with both.
+    #[test]
+    fn a_bom_or_crlf_changes_nothing() {
+        for t in crate::pro::sysfmt::as_edited(XML) {
+            assert_eq!(parse(t.as_bytes()), parse(XML.as_bytes()));
+        }
     }
 }

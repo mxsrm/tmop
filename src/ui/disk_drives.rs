@@ -131,5 +131,8 @@ mod tests {
         assert_eq!(active_times(&[some(4.0), none.clone(), some(23.0)]), "max 23%");
         assert_eq!(active_times(&[none.clone(), none.clone(), none.clone(), none.clone()]), "\u{2014}");
         assert_eq!(drive_footer(&none), "R \u{2014} \u{b7} W \u{2014}");
+        // A Windows disk PDH lists with an active time but no write rate (#244, rule 55).
+        let no_write = DiskDrive { read_bps: Some(0.0), ..some(3.0) };
+        assert_eq!(drive_footer(&no_write), format!("R {} \u{b7} W \u{2014}", format_rate(0.0)));
     }
 }

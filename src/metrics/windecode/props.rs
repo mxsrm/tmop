@@ -156,6 +156,11 @@ proptest! {
         let disks = crate::metrics::common::pdh_disks(&[("0 C:".to_string(), idle)], &[("0 C:".to_string(), read)], &[("0 C:".to_string(), pct)]);
         for d in disks {
             prop_assert!((0.0..=100.0).contains(&d.2), "active {} from idle {}", d.2, idle);
+            // Rule 55: a rate is the value PDH gave when that is a rate, else no reading.
+            for (rate, given) in [(d.3, read), (d.4, pct)] {
+                let want = (given.is_finite() && given >= 0.0).then_some(given);
+                prop_assert_eq!(rate.map(f64::to_bits), want.map(f64::to_bits), "{:?} from {}", rate, given);
+            }
         }
     }
 
@@ -205,5 +210,66 @@ proptest! {
         let _ = parse_gpu_instance(&name);
         let _ = parse_gpu_instance(&format!("pid_1_{tail}"));
         let _ = parse_gpu_instance(&format!("pid_1_{name}engtype_"));
+    }
+}
+
+/// A registry value type: the ones the readers take, weighted, and any other.
+fn reg_type() -> impl Strategy<Value = u32> {
+    prop_oneof![2 => Just(REG_SZ), 1 => Just(REG_EXPAND_SZ), 2 => Just(REG_BINARY), 2 => Just(REG_DWORD), 2 => Just(REG_QWORD), 1 => any::<u32>()]
+}
+
+/// A registry value: a type and data of any length (cut short, too long, odd).
+fn reg_raw() -> impl Strategy<Value = RegRaw> {
+    (reg_type(), proptest::collection::vec(any::<u8>(), 0..24))
+}
+
+proptest! {
+    #![proptest_config(crate::metrics::props::config(256))]
+
+    /// The second part of #244 (rule 53): `GetSystemTimes`, the hard-fault counters, a volume's
+    /// space from any bytes. No panic; a volume's used space never above its size, and no size
+    /// of 0; a counter only where the reply reaches it.
+    #[test]
+    fn system_replies_of_any_bytes(b in proptest::collection::vec(any::<u8>(), 0..400), filled in 0usize..500, free in field64(), total in field64()) {
+        prop_assert_eq!(decode_system_times(&b).is_some(), b.len() >= SYSTEM_TIMES);
+        let (reads, pages) = decode_page_reads(&b, filled);
+        prop_assert!(reads.is_none() || filled.min(b.len()) >= 88);
+        prop_assert!(pages.is_none() || filled.min(b.len()) >= 84);
+        let _ = decode_volume_space(&b);
+        match decode_volume_space(&[free.to_le_bytes(), total.to_le_bytes()].concat()) {
+            Some((used, size)) => prop_assert!(size == total && size > 0 && used <= size && used == total - free),
+            None => prop_assert!(total == 0 || free > total),
+        }
+    }
+
+    /// Registry values of any type and data: a base clock is never 0, a string never empty, and
+    /// the display drivers listed are the numbered keys with a name and a size.
+    #[test]
+    fn registry_values_of_any_data(values in proptest::collection::vec((prop_oneof![Just("0000".to_string()), Just("0001".to_string()), Just("Properties".to_string()), "[0-9]{0,5}"], proptest::option::of(reg_raw()), proptest::option::of(reg_raw()), proptest::option::of(reg_raw())), 0..6)) {
+        let keys: Vec<DisplayClassKey> = values.into_iter().map(|(subkey, d, q, m)| DisplayClassKey { subkey, driver_desc: d, qw_memory_size: q, memory_size: m }).collect();
+        for k in &keys {
+            for v in [&k.driver_desc, &k.qw_memory_size, &k.memory_size].into_iter().flatten() {
+                prop_assert!(reg_mhz(v).is_none_or(|m| m > 0));
+                prop_assert!(reg_string(v).is_none_or(|s| !s.is_empty() && s.trim() == s));
+                let _ = reg_size(v);
+            }
+        }
+        let listed = display_driver_memory(&keys);
+        prop_assert!(listed.len() <= keys.iter().filter(|k| k.subkey.len() == 4 && k.subkey.bytes().all(|c| c.is_ascii_digit())).count());
+        prop_assert!(listed.iter().all(|(name, _)| !name.is_empty()));
+    }
+
+    /// HWiNFO's shared memory (hand-written layout, `hwinfo::tests`) of any bytes, and with any
+    /// header field overwritten: no panic, and no more readings than the header counts.
+    #[test]
+    fn hwinfo_images_of_any_bytes(b in proptest::collection::vec(any::<u8>(), 0..2000), field in (0usize..11).prop_map(|f| f * 4), value in any::<u32>(), cut in any::<prop::sample::Index>()) {
+        let _ = crate::metrics::hwinfo::parse(&b);
+        let mut image = crate::metrics::hwinfo::tests::documented_image();
+        image[field..field + 4].copy_from_slice(&value.to_le_bytes());
+        if let Ok(r) = crate::metrics::hwinfo::parse(&image) {
+            prop_assert!(r.len() <= u32_at(&image, 40).unwrap_or(0) as usize);
+        }
+        let short = &image[..cut.index(image.len() + 1)];
+        let _ = crate::metrics::hwinfo::parse(short);
     }
 }

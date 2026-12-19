@@ -15,7 +15,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Power::{
-    BatteryInformation, BATTERY_CAPACITY_RELATIVE, BATTERY_INFORMATION, BATTERY_UNKNOWN_CAPACITY, BATTERY_QUERY_INFORMATION, BATTERY_TAG_INVALID, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG,
+    BatteryInformation, BATTERY_UNKNOWN_CAPACITY, BATTERY_QUERY_INFORMATION, BATTERY_TAG_INVALID, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -133,30 +133,45 @@ fn query(path: &[u16]) -> Option<Cell> {
         return None;
     }
     let q = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryInformation, AtRate: 0 };
-    let mut info = BATTERY_INFORMATION::default();
-    // SAFETY: the input is a BATTERY_QUERY_INFORMATION and the output a writable
-    // BATTERY_INFORMATION, with their sizes passed.
+    let mut info = [0u8; super::windecode::BATTERY_INFORMATION];
+    // SAFETY: the input is a BATTERY_QUERY_INFORMATION and the output a writable buffer of
+    // BATTERY_INFORMATION's size, with their sizes passed.
     unsafe {
         DeviceIoControl(
             h.0,
             IOCTL_BATTERY_QUERY_INFORMATION,
             Some((&raw const q).cast()),
             std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
-            Some((&raw mut info).cast()),
-            std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+            Some(info.as_mut_ptr().cast()),
+            info.len() as u32,
             Some(&mut got),
             None,
         )
     }
     .ok()?;
-    if (got as usize) < std::mem::size_of::<BATTERY_INFORMATION>() {
-        return None;
-    }
-    Some(Cell { relative: info.Capabilities & BATTERY_CAPACITY_RELATIVE != 0, designed: info.DesignedCapacity, full_charged: info.FullChargedCapacity, cycles: info.CycleCount })
+    super::windecode::decode_battery_information(&info[..(got as usize).min(info.len())])
 }
 
 #[cfg(test)]
 mod tests {
+    /// Writes this machine's `SYSTEM_POWER_STATUS` and `SYSTEM_BATTERY_STATE` as fixtures (#244).
+    /// Not run by `cargo test`; to capture again (Windows, not elevated):
+    ///
+    /// ```sh
+    /// TMOP_CAPTURE_FIXTURES=tests/fixtures/windows cargo test --lib -- --ignored --exact pro::power::win::tests::capture_power_fixtures
+    /// ```
+    ///
+    /// Neither holds a name, a time stamp or an address. Read the files before committing them.
+    #[test]
+    #[ignore = "writes fixture files; run by hand to capture them again"]
+    fn capture_power_fixtures() {
+        use crate::metrics::windecode::fixture::write;
+        let dir = std::path::PathBuf::from(std::env::var("TMOP_CAPTURE_FIXTURES").expect("TMOP_CAPTURE_FIXTURES names the output folder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("system_power_status.bin"), write(0, 0, &super::super::power_status_bytes().unwrap())).unwrap();
+        std::fs::write(dir.join("system_battery_state.bin"), write(0, 0, &super::super::battery_state_bytes().unwrap())).unwrap();
+    }
+
     /// Runs the real enumeration: on a machine without a battery it finds none, on a laptop it
     /// must not fail either way. Only checks that nothing panics and the result is consistent.
     #[test]

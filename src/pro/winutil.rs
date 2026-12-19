@@ -98,6 +98,12 @@ impl Key {
     }
 
     pub fn value(&self, name: &str) -> Option<Value> {
+        let (ty, data) = self.raw_value(name)?;
+        Some(decode(REG_VALUE_TYPE(ty), data))
+    }
+
+    /// The value `name` as `RegQueryValueExW` returned it: its type (`REG_*`) and its data.
+    pub fn raw_value(&self, name: &str) -> Option<(u32, Vec<u8>)> {
         let w = wide(name);
         let mut ty = REG_VALUE_TYPE(0);
         let mut len = 0u32;
@@ -114,7 +120,7 @@ impl Key {
             return None;
         }
         data.truncate(len2 as usize);
-        Some(decode(ty, data))
+        Some((ty.0, data))
     }
 
     pub fn string(&self, name: &str) -> Option<String> {

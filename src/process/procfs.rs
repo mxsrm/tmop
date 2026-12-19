@@ -38,6 +38,7 @@ impl Stat {
 /// Parses `/proc/<pid>/stat`. The name sits in parentheses and may itself hold spaces and `)`,
 /// so the fields start after the last `)`.
 pub fn parse_stat(s: &str) -> Option<Stat> {
+    let s = crate::pro::sysfmt::without_bom(s);
     let (open, close) = (s.find('(')?, s.rfind(')')?);
     if close < open {
         return None;
@@ -75,6 +76,7 @@ pub struct Status {
 }
 
 pub fn parse_status(s: &str) -> Status {
+    let s = crate::pro::sysfmt::without_bom(s);
     let mut st = Status::default();
     for line in s.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
@@ -94,12 +96,14 @@ pub fn parse_status(s: &str) -> Status {
 /// `rchar` and `wchar` of `/proc/<pid>/io`: bytes read and written by any I/O call, like the
 /// Windows transfer counts the Disk columns show.
 pub fn parse_io(s: &str) -> Option<(u64, u64)> {
+    let s = crate::pro::sysfmt::without_bom(s);
     let field = |name: &str| s.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.trim().parse::<u64>().ok());
     Some((field("rchar")?, field("wchar")?))
 }
 
 /// `btime` of `/proc/stat`: the boot time in seconds since the epoch.
 pub fn parse_btime(s: &str) -> Option<u64> {
+    let s = crate::pro::sysfmt::without_bom(s);
     s.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
 }
 
@@ -204,6 +208,7 @@ pub struct DesktopEntry {
 /// Parses the `[Desktop Entry]` group of an application entry; `None` for other types, hidden
 /// (deleted) entries and entries without a name.
 pub fn parse_desktop(s: &str) -> Option<DesktopEntry> {
+    let s = crate::pro::sysfmt::without_bom(s);
     let mut e = DesktopEntry::default();
     let (mut in_group, mut app) = (false, false);
     for line in s.lines().map(str::trim) {
@@ -501,5 +506,28 @@ mod tests {
         assert!(pkexec_error(Some(127), "Error executing command as another user: No authentication agent found.").contains("no polkit agent"));
         assert_eq!(pkexec_error(Some(1), "kill: (42): No such process"), "kill: (42): No such process");
         assert_eq!(pkexec_error(Some(1), ""), "the elevated command failed with exit code 1");
+    }
+
+    /// Rule 56 (#244): `/proc` files and a `.desktop` entry read the same with a byte order mark,
+    /// with CRLF line ends, and with both; a key the decoder does not know, or a translated one,
+    /// is skipped.
+    #[test]
+    fn a_bom_crlf_or_unknown_key_changes_nothing() {
+        use crate::pro::sysfmt::as_edited;
+        let io = "rchar: 12345\nwchar: 678\nsyscr: 9\n";
+        let btime = "cpu  1 2 3\nbtime 1700000000\n";
+        let desktop = "[Desktop Entry]\nType=Application\nName=Htop\nExec=htop\nTerminal=true\n";
+        for (a, b, c, d, e) in as_edited(STAT).into_iter().zip(as_edited(STATUS)).zip(as_edited(io)).zip(as_edited(btime)).zip(as_edited(desktop)).map(|((((a, b), c), d), e)| (a, b, c, d, e)) {
+            assert_eq!(parse_stat(&a), parse_stat(STAT));
+            assert_eq!(parse_status(&b), parse_status(STATUS));
+            assert_eq!(parse_io(&c), Some((12345, 678)));
+            assert_eq!(parse_btime(&d), Some(1_700_000_000));
+            assert_eq!(parse_desktop(&e), parse_desktop(desktop));
+        }
+        let odd = format!("VmRSSx:\t 1 kB\nSpeicher:\t 9 kB\n{STATUS}VmSwap2:\t 5 kB\n");
+        assert_eq!(parse_status(&odd), parse_status(STATUS));
+        assert_eq!(parse_io("rchar2: 1\nrchar: 5\nwchar: 6\n"), Some((5, 6)));
+        let translated = desktop.replace("Name=Htop\n", "Name[de]=Prozesse\nName=Htop\nName[fr]=Processus\n");
+        assert_eq!(parse_desktop(&translated), parse_desktop(desktop));
     }
 }

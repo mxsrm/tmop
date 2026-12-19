@@ -135,8 +135,8 @@ pub struct DiskCounters {
 }
 
 /// One Windows disk between two readings: (disk number, its volumes as "C: D:", active time in
-/// %, read B/s, write B/s).
-pub type DiskUse = (u32, String, f32, f64, f64);
+/// %, read B/s, write B/s). A rate the source did not give is `None`, no reading (#244, rule 55).
+pub type DiskUse = (u32, String, f32, Option<f64>, Option<f64>);
 
 /// Each disk's active time and throughput between two readings of the same disks, keyed by
 /// device number and without volumes; a disk not read both times is left out.
@@ -156,17 +156,20 @@ pub fn disk_deltas(prev: &[(u32, DiskCounters)], now: &[(u32, DiskCounters)]) ->
         }
         let secs = span as f64 / 1e7;
         let idle = (n.idle.saturating_sub(p.idle) as f64 / span as f64).clamp(0.0, 1.0);
-        out.push((*id, String::new(), ((1.0 - idle) * 100.0) as f32, n.read.saturating_sub(p.read) as f64 / secs, n.written.saturating_sub(p.written) as f64 / secs));
+        out.push((*id, String::new(), ((1.0 - idle) * 100.0) as f32, Some(n.read.saturating_sub(p.read) as f64 / secs), Some(n.written.saturating_sub(p.written) as f64 / secs)));
     }
     out
 }
 
 /// The grouped view of `disks`: active time as their average (as PDH's `_Total`) and summed
-/// throughput; `None` without a disk.
+/// throughput; `None` without a disk, or when a disk has no read or write rate (a sum without it
+/// would be too low, rule 55).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn group_disks(disks: &[DiskUse]) -> Option<(f32, f64, f64)> {
     let busy: f64 = disks.iter().map(|d| d.2 as f64).sum();
-    (!disks.is_empty()).then(|| ((busy / disks.len() as f64) as f32, disks.iter().map(|d| d.3).sum(), disks.iter().map(|d| d.4).sum()))
+    let read: f64 = disks.iter().map(|d| d.3).sum::<Option<f64>>()?;
+    let write: f64 = disks.iter().map(|d| d.4).sum::<Option<f64>>()?;
+    (!disks.is_empty()).then(|| ((busy / disks.len() as f64) as f32, read, write))
 }
 
 /// Disk number and volumes of a PDH `PhysicalDisk` instance: "0 C: D:" is disk 0 with "C: D:",
@@ -178,10 +181,11 @@ pub fn parse_disk_instance(name: &str) -> Option<(u32, &str)> {
 
 /// PDH's `PhysicalDisk(*)` idle time, read rate and write rate joined by instance into one
 /// reading per disk, in disk order. A disk without an idle reading, or with one that is not a
-/// number, is left out.
+/// number, is left out. A disk without a read or write value, or with one that is not a rate
+/// (negative, NaN, infinite), has no reading for that rate, never 0 (#244, rule 55).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn pdh_disks(idle: &[(String, f64)], read: &[(String, f64)], write: &[(String, f64)]) -> Vec<DiskUse> {
-    let of = |items: &[(String, f64)], name: &str| items.iter().find(|(n, _)| n == name).map_or(0.0, |(_, v)| v.max(0.0));
+    let of = |items: &[(String, f64)], name: &str| items.iter().find(|(n, _)| n == name).map(|(_, v)| *v).filter(|v| v.is_finite() && *v >= 0.0);
     let mut out: Vec<DiskUse> = idle
         .iter()
         .filter(|(_, idle)| idle.is_finite())
@@ -260,7 +264,7 @@ pub fn volumes_storage(disks: &[DiskUse], space_of: impl Fn(&str) -> Option<(u64
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_drive(d: &DiskUse, model: &str, firmware: &str) -> DiskDrive {
     let name = format!("Disk {}", d.0);
-    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: Some(d.2), read_bps: Some(d.3), write_bps: Some(d.4), space: None, temperature: None }
+    DiskDrive { id: d.0.to_string(), title: disk_title(&name, &d.1), name, volumes: d.1.clone(), model: model.to_string(), firmware: firmware.to_string(), active_pct: Some(d.2), read_bps: d.3, write_bps: d.4, space: None, temperature: None }
 }
 
 /// A disk's model from the vendor and product its device reports, either of which may be empty
@@ -560,7 +564,7 @@ mod tests {
         let prev = [(0, c(1_000, 0, 0, 0)), (1, c(0, 0, 0, 0))];
         let now = [(0, c(2_001_000, 500, 5_000_000, 10_000_000)), (1, c(0, 0, 10_000_000, 10_000_000)), (2, c(9, 9, 0, 9))];
         let each = disk_deltas(&prev, &now);
-        assert_eq!(each, [(0, String::new(), 50.0, 2_000_000.0, 500.0), (1, String::new(), 0.0, 0.0, 0.0)]);
+        assert_eq!(each, [(0, String::new(), 50.0, Some(2_000_000.0), Some(500.0)), (1, String::new(), 0.0, Some(0.0), Some(0.0))]);
         let (active, r, w) = group_disks(&each).unwrap();
         assert!((active - 25.0).abs() < 1e-3, "{active}");
         assert_eq!((r, w), (2_000_000.0, 500.0));
@@ -577,7 +581,7 @@ mod tests {
         let c = |read, written, idle, query| DiskCounters { read, written, idle, query };
         let prev = [(0, c(0, 0, 0, 0)), (1, c(5_000, 5_000, 9_000_000_000, 100))];
         let now = [(0, c(0, 0, 10_000_000, 10_000_000)), (1, c(10, 10, 4_000_000, 10_000_100))];
-        assert_eq!(disk_deltas(&prev, &now), [(0, String::new(), 0.0, 0.0, 0.0)]);
+        assert_eq!(disk_deltas(&prev, &now), [(0, String::new(), 0.0, Some(0.0), Some(0.0))]);
         let edge = [(0, c(0, 0, i64::MIN, i64::MIN))];
         assert_eq!(disk_deltas(&edge, &[(0, c(0, 0, i64::MAX, i64::MAX))]).len(), 1);
         assert!(disk_deltas(&[(0, c(0, 0, i64::MAX, i64::MAX))], &edge).is_empty());
@@ -595,12 +599,25 @@ mod tests {
         let read = v(&[("0 C: D:", 10.0), ("1 E:", 2000.0), ("_Total", 2010.0)]);
         let write = v(&[("1 E:", 300.0), ("0 C: D:", -1.0)]);
         let disks = pdh_disks(&idle, &read, &write);
-        assert_eq!(disks, [(0, "C: D:".to_string(), 0.0, 10.0, 0.0), (1, "E:".to_string(), 60.0, 2000.0, 300.0), (2, String::new(), 1.0, 0.0, 0.0)]);
+        // Rule 55: disk 0's write rate is negative and disk 2 has none: no reading, not 0.
+        assert_eq!(disks, [(0, "C: D:".to_string(), 0.0, Some(10.0), None), (1, "E:".to_string(), 60.0, Some(2000.0), Some(300.0)), (2, String::new(), 1.0, None, None)]);
         assert!(pdh_disks(&[], &read, &write).is_empty());
         let d = windows_drive(&disks[1], "Samsung SSD 990 PRO 2TB", "4B2QJXD7");
         assert_eq!((d.id.as_str(), d.name.as_str(), d.volumes.as_str(), d.title.as_str(), d.model.as_str()), ("1", "Disk 1", "E:", "Disk 1 (E:)", "Samsung SSD 990 PRO 2TB"));
         assert_eq!((d.active_pct, d.read_bps, d.write_bps), (Some(60.0), Some(2000.0), Some(300.0)));
         assert_eq!(windows_drive(&disks[2], "", "").title, "Disk 2");
+        let d = windows_drive(&disks[2], "", "");
+        assert_eq!((d.active_pct, d.read_bps, d.write_bps), (Some(1.0), None, None));
+        assert_eq!((d.read().text(|v| format!("{v}")), d.write().plain(|v| format!("{v}"))), (crate::metrics::reading::NONE_TEXT.to_string(), crate::metrics::reading::NONE_PLAIN.to_string()));
+        // A group with a disk without a rate has no grouped rate; one of 0 is a rate.
+        assert_eq!(group_disks(&disks), None);
+        assert_eq!(group_disks(&disks[1..2]), Some((60.0, 2000.0, 300.0)));
+        assert_eq!(group_disks(&[(3, String::new(), 0.0, Some(0.0), Some(0.0))]), Some((0.0, 0.0, 0.0)));
+        // Only one of the two rates missing, either way round: still no grouped reading.
+        let both = (4, String::new(), 10.0, Some(5.0), Some(6.0));
+        assert_eq!(group_disks(&[both.clone(), (5, String::new(), 0.0, None, Some(1.0))]), None);
+        assert_eq!(group_disks(&[both.clone(), (5, String::new(), 0.0, Some(1.0), None)]), None);
+        assert_eq!(group_disks(&[both, (5, String::new(), 0.0, Some(1.0), Some(1.0))]), Some((5.0, 6.0, 7.0)));
     }
 
     #[test]
@@ -638,7 +655,7 @@ mod tests {
             "S:" => Some((10, 2000)),
             _ => None,
         };
-        let disk = |n: u32, v: &str| (n, v.to_string(), 0.0, 0.0, 0.0);
+        let disk = |n: u32, v: &str| (n, v.to_string(), 0.0, Some(0.0), Some(0.0));
         // Disk 0 holds C: and D:; S: is spread over disks 1 and 2.
         let s = volumes_storage(&[disk(0, "C: D:"), disk(1, "S:"), disk(2, "S:")], space);
         assert_eq!(s.each.get("0"), Some(&(350, 1500)));

@@ -3,9 +3,33 @@
 //!
 //! Compiled and tested on every host; only the readers in the per-OS modules are cfg-gated.
 
+/// `text` without a UTF-8 byte order mark at its start. The kernel and the macOS tools write
+/// none, but a file saved by an editor (a `.desktop` entry, os-release, a copied fixture) may
+/// carry one, and it would hide the first line's key. Every text decoder of the Linux and macOS
+/// readers starts with it; line ends need nothing, as `str::lines` drops a `\r` before `\n` and
+/// the decoders trim or split on whitespace.
+///
+/// Rule 56 (#244): a text decoder of the Linux and macOS readers reads the same values from its
+/// input with a byte order mark, with CRLF line ends, or both, and skips a line whose key it does
+/// not know (a newer kernel's or tool's, or a translated one such as `Name[de]`): such a line
+/// never hides or replaces a known value and is never read as 0. Checked by the tests named
+/// `a_bom_crlf_or_unknown_key_changes_nothing` with [`as_edited`].
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// `text` as an editor on another system might have saved it: with a byte order mark, with CRLF
+/// line ends, and with both. The text decoders' tests check that each reads the same (#244).
+#[cfg(test)]
+pub fn as_edited(text: &str) -> [String; 3] {
+    let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    [format!("\u{feff}{text}"), crlf.clone(), format!("\u{feff}{crlf}")]
+}
+
 /// `KEY=value` lines with shell-style quoting (os-release, `/etc/default/*`). Comments and lines
 /// without `=` are skipped; later keys do not replace earlier ones' order.
 pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    let text = without_bom(text);
     let mut out = Vec::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -56,6 +80,7 @@ pub struct DesktopEntry {
 
 /// Parses a `.desktop` file; None when it has no `[Desktop Entry]` group.
 pub fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
+    let text = without_bom(text);
     let mut e = DesktopEntry { autostart_enabled: true, ..Default::default() };
     let mut seen = false;
     let mut inside = false;
@@ -373,7 +398,7 @@ fn xml_unescape(s: &str) -> String {
 /// Parses an XML property list (`<plist>` with one root value). None for anything else,
 /// including binary plists (`bplist00`).
 pub fn parse_plist_xml(text: &str) -> Option<Plist> {
-    let mut x = Xml { s: text, i: 0 };
+    let mut x = Xml { s: without_bom(text), i: 0 };
     loop {
         match x.next_tag()? {
             Tok::Open("plist") => break,
@@ -582,5 +607,23 @@ Exec=nope
         assert_eq!(copyright_holder("Copyright (c) 2023, Mozilla Corporation"), "Mozilla Corporation");
         assert_eq!(copyright_holder("2019"), "");
         assert_eq!(copyright_holder(""), "");
+    }
+
+    /// Rule 56 (#244): os-release, a `.desktop` entry and an XML plist read the same with a byte
+    /// order mark, with CRLF line ends, and with both; a translated key (`Name[de]`) or one the
+    /// decoder does not know never replaces the plain one.
+    #[test]
+    fn a_bom_crlf_or_unknown_key_changes_nothing() {
+        for t in as_edited(OS_RELEASE) {
+            assert_eq!(parse_env_file(&t), parse_env_file(OS_RELEASE));
+        }
+        for t in as_edited(DESKTOP) {
+            assert_eq!(parse_desktop_entry(&t), parse_desktop_entry(DESKTOP));
+        }
+        for t in as_edited(PLIST) {
+            assert_eq!(parse_plist_xml(&t), parse_plist_xml(PLIST));
+        }
+        let translated = DESKTOP.replace("Name=Evolution Alarm Notify\n", "Name[fr]=Notification\nX-Unknown-Key=1\nName=Evolution Alarm Notify\nName[ja]=Alarm\n");
+        assert_eq!(parse_desktop_entry(&translated), parse_desktop_entry(DESKTOP));
     }
 }

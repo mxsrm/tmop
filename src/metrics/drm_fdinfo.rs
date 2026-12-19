@@ -68,6 +68,7 @@ const SIZE: &[(&str, u64)] = &[("KiB", 1024), ("MiB", 1024 * 1024)];
 /// The client an fdinfo text describes; `None` when it is not a DRM file, or lacks the client id
 /// (without it nothing can be told apart, so nothing is counted).
 pub fn parse(text: &str) -> Option<Client> {
+    let text = crate::pro::sysfmt::without_bom(text);
     let mut c = Client::default();
     let mut id = None;
     for line in text.lines() {
@@ -278,59 +279,11 @@ mod tests {
 
     /// The i915 example of `Documentation/gpu/i915.rst` ("i915 DRM client usage stats
     /// implementation"), as printed there.
-    pub const I915_DOC: &str = "pos:    0
-flags:  0100002
-mnt_id: 21
-drm-driver: i915
-drm-pdev:   0000:00:02.0
-drm-client-id:      7
-drm-engine-render:  9288864723 ns
-drm-engine-copy:    2035071108 ns
-drm-engine-video:   0 ns
-drm-engine-capacity-video:   2
-drm-engine-video-enhance:   0 ns
-";
+    pub const I915_DOC: &str = include_str!("../../tests/fixtures/linux/drm_fdinfo_i915_doc.txt");
 
     /// The xe example of `drivers/gpu/drm/xe/xe_drm_client.c` ("DRM Client usage stats",
     /// rendered as `Documentation/gpu/xe/xe-drm-usage-stats.rst`), as printed there.
-    pub const XE_DOC: &str = "pos:    0
-flags:  0100002
-mnt_id: 26
-ino:    685
-drm-driver:     xe
-drm-client-id:  3
-drm-pdev:       0000:03:00.0
-drm-total-system:       0
-drm-shared-system:      0
-drm-active-system:      0
-drm-resident-system:    0
-drm-purgeable-system:   0
-drm-total-gtt:  192 KiB
-drm-shared-gtt: 0
-drm-active-gtt: 0
-drm-resident-gtt:       192 KiB
-drm-total-vram0:        23992 KiB
-drm-shared-vram0:       16 MiB
-drm-active-vram0:       0
-drm-resident-vram0:     23992 KiB
-drm-total-stolen:       0
-drm-shared-stolen:      0
-drm-active-stolen:      0
-drm-resident-stolen:    0
-drm-cycles-rcs: 28257900
-drm-total-cycles-rcs:   7655183225
-drm-cycles-bcs: 0
-drm-total-cycles-bcs:   7655183225
-drm-cycles-vcs: 0
-drm-total-cycles-vcs:   7655183225
-drm-engine-capacity-vcs:        2
-drm-cycles-vecs:        0
-drm-total-cycles-vecs:  7655183225
-drm-engine-capacity-vecs:       2
-drm-cycles-ccs: 0
-drm-total-cycles-ccs:   7655183225
-drm-engine-capacity-ccs:        4
-";
+    pub const XE_DOC: &str = include_str!("../../tests/fixtures/linux/drm_fdinfo_xe_doc.txt");
 
     /// `text` with every number of `key` (exact key, before the colon) replaced by `n`.
     pub fn with(text: &str, key: &str, n: u64) -> String {
@@ -505,35 +458,7 @@ drm-engine-capacity-ccs:        4
     /// format strings with made-up values (the kernel documents no amdgpu example). Memory via
     /// `drm_print_memory_stats()` (sizes in KiB / MiB when divisible); an engine is printed only
     /// once it has been used, here `gfx` and `dec`.
-    pub const AMDGPU_SRC: &str = "pos:\t0
-flags:\t02100002
-mnt_id:\t24
-ino:\t1066
-drm-driver:\tamdgpu
-drm-client-id:\t1042
-drm-pdev:\t0000:03:00.0
-pasid:\t32771
-drm-total-vram:\t188 MiB
-drm-shared-vram:\t0
-drm-resident-vram:\t188 MiB
-drm-purgeable-vram:\t0
-drm-total-gtt:\t2 MiB
-drm-shared-gtt:\t0
-drm-resident-gtt:\t2 MiB
-drm-purgeable-gtt:\t0
-drm-total-cpu:\t0
-drm-shared-cpu:\t0
-drm-resident-cpu:\t0
-drm-purgeable-cpu:\t0
-drm-memory-vram:\t192512 KiB
-drm-memory-gtt: \t2048 KiB
-drm-memory-cpu: \t0 KiB
-amd-evicted-vram:\t0 KiB
-amd-requested-vram:\t192512 KiB
-amd-requested-gtt:\t2048 KiB
-drm-engine-gfx:\t1563841002 ns
-drm-engine-dec:\t41188213 ns
-";
+    pub const AMDGPU_SRC: &str = include_str!("../../tests/fixtures/linux/drm_fdinfo_amdgpu.txt");
 
     #[test]
     fn amdgpu_source_format_parses() {
@@ -572,5 +497,18 @@ drm-engine-dec:\t41188213 ns
         ]);
         assert_eq!(p, [(1, 55.0), (2, 45.0), (3, 100.0), (4, 0.0)].into());
         assert!(process_busy([]).is_empty());
+    }
+
+    /// Rule 56 (#244): the fdinfo examples read the same with a byte order mark, with CRLF line
+    /// ends, and with both; a key the decoder does not know (a newer driver's) is skipped.
+    #[test]
+    fn a_bom_crlf_or_unknown_key_changes_nothing() {
+        for text in [I915_DOC, XE_DOC, AMDGPU_SRC] {
+            for t in crate::pro::sysfmt::as_edited(text) {
+                assert_eq!(parse(&t), parse(text));
+            }
+        }
+        let newer = format!("drm-future-counter:\t7 ns\nfoo-engine-render:\t1 ns\n{I915_DOC}");
+        assert_eq!(parse(&newer), parse(I915_DOC));
     }
 }

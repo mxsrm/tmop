@@ -197,6 +197,17 @@ pub fn decode_processor_performance(buf: &[u8]) -> Vec<Ticks> {
         .collect()
 }
 
+/// `GetSystemTimes`' three FILETIMEs (idle, kernel with idle, user; 100 ns), 24 bytes.
+pub(crate) const SYSTEM_TIMES: usize = 24;
+
+/// All processors' times from `GetSystemTimes`' reply; `None` when it is cut short.
+pub fn decode_system_times(b: &[u8]) -> Option<Ticks> {
+    if b.len() < SYSTEM_TIMES {
+        return None;
+    }
+    Some(Ticks { idle: u64_at(b, 0)?, kernel: u64_at(b, 8)?, user: u64_at(b, 16)? })
+}
+
 /// `PROCESSOR_POWER_INFORMATION`: Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState,
 /// CurrentIdleState (u32 each).
 pub(crate) const PROCESSOR_POWER: usize = 24;
@@ -263,8 +274,31 @@ pub fn decode_memory(status: &[u8], perf: Option<&[u8]>) -> Option<MemoryFigures
     })
 }
 
+/// The hard-fault counters of a `SystemPerformanceInformation` reply of which the system filled
+/// `filled` bytes: the disk reads made to resolve hard faults (`PageReadIoCount`) and the pages
+/// they brought in (`PageReadCount`), each `None` where the reply does not reach it.
+pub fn decode_page_reads(buf: &[u8], filled: usize) -> (Option<u64>, Option<u64>) {
+    use super::faults::{perf_info_u32, PERF_PAGE_READ_COUNT, PERF_PAGE_READ_IO_COUNT};
+    let at = |offset| perf_info_u32(buf, filled, offset).map(u64::from);
+    (at(PERF_PAGE_READ_IO_COUNT), at(PERF_PAGE_READ_COUNT))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Disks
+
+/// `GetDiskFreeSpaceExW`'s answers for a volume as 16 bytes: the bytes free to the caller, then
+/// its size (u64 each).
+pub(crate) const VOLUME_SPACE: usize = 16;
+
+/// A volume's used and total bytes from [`VOLUME_SPACE`] bytes. No reading for a reply cut short,
+/// a size of 0 (no medium) or more free than the size (not what the system writes; rule 53).
+pub fn decode_volume_space(b: &[u8]) -> Option<(u64, u64)> {
+    if b.len() < VOLUME_SPACE {
+        return None;
+    }
+    let (free, total) = (u64_at(b, 0)?, u64_at(b, 8)?);
+    (total > 0 && free <= total).then(|| (total - free, total))
+}
 
 /// `DISK_PERFORMANCE` (88 bytes): BytesRead, BytesWritten, ReadTime, WriteTime, IdleTime (i64),
 /// four u32 counts, QueryTime (i64) at 56, StorageDeviceNumber, StorageManagerName.
@@ -445,6 +479,79 @@ pub(crate) fn engine_uses(items: &[(String, f64)]) -> impl Iterator<Item = Engin
 /// The PDH `GPU Engine(*)` instances folded by [`fold_gpu`].
 pub(crate) fn aggregate_gpu(items: &[(String, f64)]) -> (GpuSample, HashMap<u32, f32>) {
     fold_gpu(engine_uses(items))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry values
+
+/// Registry value types (`REG_*`) the readers take.
+pub(crate) const REG_SZ: u32 = 1;
+pub(crate) const REG_EXPAND_SZ: u32 = 2;
+pub(crate) const REG_BINARY: u32 = 3;
+pub(crate) const REG_DWORD: u32 = 4;
+pub(crate) const REG_QWORD: u32 = 11;
+
+/// A registry value as `RegQueryValueExW` returned it: its type and its data.
+pub type RegRaw = (u32, Vec<u8>);
+
+/// A registry string (`REG_SZ`, `REG_EXPAND_SZ` unexpanded): its UTF-16 text up to the first NUL,
+/// trimmed; `None` for another type or an empty string. An unpaired surrogate is U+FFFD.
+pub fn reg_string((ty, data): &RegRaw) -> Option<String> {
+    if *ty != REG_SZ && *ty != REG_EXPAND_SZ {
+        return None;
+    }
+    let n = units(data).position(|u| u == 0).unwrap_or(data.len() / 2);
+    Some(utf16_lossy(&data[..n * 2]).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The base clock of `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\~MHz`: a `REG_DWORD`
+/// (a `REG_QWORD` or a number in a string is taken too). No reading for 0, a value that does not
+/// fit 32 bits, data cut short or another type: no processor runs at 0 MHz (rule 53).
+pub fn reg_mhz(raw: &RegRaw) -> Option<u32> {
+    let (ty, data) = raw;
+    let v = match *ty {
+        REG_DWORD => u32_at(data, 0),
+        REG_QWORD => u64_at(data, 0).and_then(|v| u32::try_from(v).ok()),
+        REG_SZ | REG_EXPAND_SZ => reg_string(raw)?.parse().ok(),
+        _ => None,
+    };
+    v.filter(|m| *m > 0)
+}
+
+/// A size in a registry value as display drivers write it: a `REG_QWORD`, a `REG_DWORD`, or
+/// `REG_BINARY` of 8 or 4 bytes (older drivers); `None` for anything else.
+pub fn reg_size((ty, data): &RegRaw) -> Option<u64> {
+    match *ty {
+        REG_QWORD => u64_at(data, 0),
+        REG_DWORD => u32_at(data, 0).map(u64::from),
+        REG_BINARY if data.len() >= 8 => u64_at(data, 0),
+        REG_BINARY => u32_at(data, 0).map(u64::from),
+        _ => None,
+    }
+}
+
+/// One subkey of the display adapter class (`{4d36e968-...}\NNNN`): its name and the values the
+/// reader takes (`DriverDesc`, `HardwareInformation.qwMemorySize`, `HardwareInformation.MemorySize`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayClassKey {
+    pub subkey: String,
+    pub driver_desc: Option<RegRaw>,
+    pub qw_memory_size: Option<RegRaw>,
+    pub memory_size: Option<RegRaw>,
+}
+
+/// (driver name, physical memory size) of each display driver: the class's numbered subkeys
+/// ("0000") with a name and a size (the 64-bit value, else the older 32-bit one), in order. What
+/// Task Manager shows as the dedicated memory size.
+pub fn display_driver_memory(keys: &[DisplayClassKey]) -> Vec<(String, u64)> {
+    keys.iter()
+        .filter(|k| k.subkey.len() == 4 && k.subkey.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|k| {
+            let name = reg_string(k.driver_desc.as_ref()?)?;
+            let size = k.qw_memory_size.as_ref().and_then(reg_size).or_else(|| k.memory_size.as_ref().and_then(reg_size))?;
+            Some((name, size))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -632,6 +739,163 @@ pub(crate) mod fixture {
             }
         }
         shift_times(b, &times);
+    }
+
+    /// The address a scrubbed buffer with pointers is said to have been filled at, in place of the
+    /// captured one (a heap address, which ASLR picks anew each run).
+    pub const NEUTRAL_BASE: usize = 0x1_0000_0000;
+    /// The text of a scrubbed command line.
+    pub const NEUTRAL_COMMAND_LINE: &str = r#""C:\Program Files\App\app.exe" --option value"#;
+    /// The base clock (`~MHz`) of a scrubbed registry capture: the captured one names the
+    /// processor model.
+    pub const NEUTRAL_BASE_MHZ: u32 = 3000;
+    /// Display drivers that are part of Windows: their names stay in a captured display class,
+    /// every other one becomes `Display adapter N`.
+    pub const WINDOWS_DISPLAY_DRIVERS: &[&str] = &["Microsoft Basic Display Adapter", "Microsoft Basic Render Driver", "Microsoft Remote Display Adapter"];
+    /// The value names the registry readers ask for.
+    pub const REGISTRY_VALUE_NAMES: &[&str] = &["~MHz", "DriverDesc", "HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"];
+
+    /// A `ProcessCommandLineInformation` reply filled at `base`: the `UNICODE_STRING` as captured,
+    /// its text replaced by [`NEUTRAL_COMMAND_LINE`] and the pointer rewritten for [`NEUTRAL_BASE`];
+    /// the bytes after the text (what the 32 KiB buffer held besides) left out. Panics unless the
+    /// text follows the structure, as Windows writes it.
+    pub fn scrub_command_line(b: &[u8], base: usize) -> Vec<u8> {
+        let ptr = super::u64_at(b, 8).unwrap() as usize;
+        assert_eq!(ptr - base, crate::process::windecode::UNICODE_STRING, "the text does not follow the structure");
+        let text: Vec<u8> = NEUTRAL_COMMAND_LINE.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+        let mut out = b[..crate::process::windecode::UNICODE_STRING].to_vec();
+        out[0..2].copy_from_slice(&((text.len() - 2) as u16).to_le_bytes());
+        out[2..4].copy_from_slice(&(text.len() as u16).to_le_bytes());
+        out[8..16].copy_from_slice(&((NEUTRAL_BASE + crate::process::windecode::UNICODE_STRING) as u64).to_le_bytes());
+        out.extend(text);
+        out
+    }
+
+    /// `GetProcessTimes`' reply: the creation time set to [`NEUTRAL_FILETIME`] (it tells when the
+    /// process started), the exit time to 0 (a running process has none); the kernel and user
+    /// times (durations) stay.
+    pub fn scrub_process_times(b: &mut [u8]) {
+        b[0..8].copy_from_slice(&NEUTRAL_FILETIME.to_le_bytes());
+        b[8..16].fill(0);
+    }
+
+    /// One captured registry value: (subkey, value name, type, data).
+    pub type RegRecord = (String, String, u32, Vec<u8>);
+
+    /// Registry values as one buffer: per value the subkey and the value name (each a u16 count
+    /// of UTF-16 units, then the units), the type (u32) and the data (a u32 length, then the bytes).
+    pub fn encode_registry(records: &[RegRecord]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (subkey, name, ty, data) in records {
+            for s in [subkey, name] {
+                out.extend((s.encode_utf16().count() as u16).to_le_bytes());
+                out.extend(s.encode_utf16().flat_map(|u| u.to_le_bytes()));
+            }
+            out.extend(ty.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+        }
+        out
+    }
+
+    /// The records of [`encode_registry`]'s buffer.
+    pub fn decode_registry(mut b: &[u8]) -> Vec<RegRecord> {
+        let mut out = Vec::new();
+        let text = |b: &mut &[u8]| {
+            let n = super::u16_at(b, 0).unwrap() as usize;
+            let s = super::utf16(&b[2..2 + n * 2]).unwrap();
+            *b = &b[2 + n * 2..];
+            s
+        };
+        while !b.is_empty() {
+            let (subkey, name) = (text(&mut b), text(&mut b));
+            let (ty, len) = (super::u32_at(b, 0).unwrap(), super::u32_at(b, 4).unwrap() as usize);
+            out.push((subkey, name, ty, b[8..8 + len].to_vec()));
+            b = &b[8 + len..];
+        }
+        out
+    }
+
+    /// The display class's keys of [`decode_registry`]'s records, as `display_class_keys` reads them.
+    pub fn display_class(records: &[RegRecord]) -> Vec<super::DisplayClassKey> {
+        let mut keys: Vec<super::DisplayClassKey> = Vec::new();
+        for (subkey, name, ty, data) in records {
+            if keys.last().is_none_or(|k| k.subkey != *subkey) {
+                keys.push(super::DisplayClassKey { subkey: subkey.clone(), ..Default::default() });
+            }
+            let k = keys.last_mut().unwrap();
+            let raw = Some((*ty, data.clone()));
+            match name.as_str() {
+                "DriverDesc" => k.driver_desc = raw,
+                "HardwareInformation.qwMemorySize" => k.qw_memory_size = raw,
+                "HardwareInformation.MemorySize" => k.memory_size = raw,
+                _ => {}
+            }
+        }
+        keys
+    }
+
+    /// A display memory size of a scrubbed registry capture, for a 64-bit size above 4 GiB (the
+    /// captured one narrows down the GPU model; the 32-bit one is capped below 4 GiB and stays).
+    pub const NEUTRAL_VRAM: u64 = 8 << 30;
+
+    /// Captured registry values: a subkey that only repeats a Windows driver already kept (the
+    /// number of remote display adapters tells how the machine was used) is left out; a
+    /// `DriverDesc` that is not one of [`WINDOWS_DISPLAY_DRIVERS`] becomes `Display adapter N` (N
+    /// counting the replaced ones), a `~MHz` becomes [`NEUTRAL_BASE_MHZ`], a `qwMemorySize` above
+    /// 4 GiB becomes [`NEUTRAL_VRAM`]; other sizes stay. Strings stay `REG_SZ` with their NUL.
+    pub fn scrub_registry(records: &mut Vec<RegRecord>) {
+        let desc = |r: &RegRecord| (r.1 == "DriverDesc").then(|| super::reg_string(&(r.2, r.3.clone()))).flatten();
+        let mut seen: Vec<String> = Vec::new();
+        let mut repeated: Vec<String> = Vec::new();
+        for r in records.iter() {
+            if let Some(d) = desc(r).filter(|d| WINDOWS_DISPLAY_DRIVERS.contains(&d.as_str())) {
+                let alone = records.iter().filter(|o| o.0 == r.0).count() == 1;
+                if seen.contains(&d) && alone {
+                    repeated.push(r.0.clone());
+                }
+                seen.push(d);
+            }
+        }
+        records.retain(|r| !repeated.contains(&r.0));
+        let mut n = 0;
+        for (_, name, ty, data) in records.iter_mut() {
+            match name.as_str() {
+                "DriverDesc" => {
+                    let kept = super::reg_string(&(*ty, data.clone())).is_some_and(|s| WINDOWS_DISPLAY_DRIVERS.contains(&s.as_str()));
+                    if !kept {
+                        *data = format!("Display adapter {n}").encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+                        *ty = super::REG_SZ;
+                        n += 1;
+                    }
+                }
+                "HardwareInformation.qwMemorySize" if super::reg_size(&(*ty, data.clone())).is_some_and(|v| v > 1 << 32) => {
+                    *data = NEUTRAL_VRAM.to_le_bytes().to_vec();
+                    *ty = super::REG_QWORD;
+                }
+                "~MHz" => {
+                    *data = NEUTRAL_BASE_MHZ.to_le_bytes().to_vec();
+                    *ty = super::REG_DWORD;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The size of a scrubbed volume: 1 TiB. The captured one is the size of the machine's disk.
+    pub const NEUTRAL_VOLUME: u64 = 1 << 40;
+
+    /// `GetDiskFreeSpaceExW`'s two answers (free to the caller, size): the size set to
+    /// [`NEUTRAL_VOLUME`], the free space to the same share of it in whole GiB (at least 1 GiB
+    /// free and 1 GiB used), so neither tells the machine's exact disk or how full it is to the
+    /// byte.
+    pub fn scrub_volume_space(b: &mut [u8]) {
+        let (free, total) = (super::u64_at(b, 0).unwrap(), super::u64_at(b, 8).unwrap());
+        let gib = 1u64 << 30;
+        let share = if total == 0 { 0.5 } else { free.min(total) as f64 / total as f64 };
+        let free = ((share * (NEUTRAL_VOLUME / gib) as f64).round() as u64).clamp(1, NEUTRAL_VOLUME / gib - 1) * gib;
+        b[0..8].copy_from_slice(&free.to_le_bytes());
+        b[8..16].copy_from_slice(&NEUTRAL_VOLUME.to_le_bytes());
     }
 
     /// The fixture `name` (a file in `tests/fixtures/windows`), read when the test runs.
