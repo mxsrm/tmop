@@ -1,0 +1,2 @@
+tests/fixtures/linux/** -text
+tests/fixtures/macos/** -text

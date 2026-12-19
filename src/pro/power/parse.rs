@@ -138,6 +138,7 @@ pub fn combine(supplies: &[Supply]) -> (Option<bool>, Option<Battery>) {
 
 /// `powerprofilesctl list`: (profile, active), the active one marked with `*`.
 pub fn parse_profiles(text: &str) -> Vec<(String, bool)> {
+    let text = crate::pro::sysfmt::without_bom(text);
     text.lines()
         .filter_map(|l| {
             let active = l.starts_with('*');
@@ -195,6 +196,7 @@ pub fn cpufreq_policy(policies: &[Attr], global: Attr) -> Vec<PolicyRow> {
 
 /// Battery state from `pmset -g batt`, and whether power comes from AC.
 pub fn parse_pmset_batt(text: &str) -> (Option<bool>, Option<Battery>) {
+    let text = crate::pro::sysfmt::without_bom(text);
     let ac = text.lines().find_map(|l| l.split_once("drawing from '")).map(|(_, r)| r.starts_with("AC"));
     let line = text.lines().find(|l| l.contains("InternalBattery") || (l.contains('%') && l.contains(';')));
     let Some(line) = line else { return (ac, None) };
@@ -359,6 +361,7 @@ pub fn windows_battery(st: WinStatus, state: Option<WinState>) -> Option<Battery
 
 /// `pmset -g custom`: the settings per source, ("AC Power" | "Battery Power" | "UPS Power", pairs).
 pub fn parse_pmset_custom(text: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let text = crate::pro::sysfmt::without_bom(text);
     let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for line in text.lines() {
         if !line.starts_with(' ') && !line.starts_with('\t') {
@@ -409,6 +412,7 @@ pub fn pmset_policy(custom: &[(String, Vec<(String, String)>)]) -> Vec<PolicyRow
 
 /// The `lowpowermode` (or `powermode`) value in effect, from `pmset -g`.
 pub fn pmset_low_power(text: &str) -> Option<bool> {
+    let text = crate::pro::sysfmt::without_bom(text);
     text.lines().find_map(|l| {
         let mut it = l.split_whitespace();
         match (it.next(), it.next()) {
@@ -664,7 +668,7 @@ mod tests {
 
     #[test]
     fn pmset() {
-        let batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=4653155)\t85%; discharging; 4:12 remaining present: true\n";
+        let batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t85%; discharging; 4:12 remaining present: true\n";
         let (ac, b) = parse_pmset_batt(batt);
         let b = b.unwrap();
         assert_eq!((ac, b.percent, b.charging, b.seconds_left), (Some(false), Some(85), false, Some(4 * 3600 + 12 * 60)));
@@ -749,5 +753,24 @@ mod tests {
         let no_volts = smart_battery(&[("AppleRawMaxCapacity", "4123"), ("DesignCapacity", "4563"), ("CycleCount", "-1")]);
         assert_eq!(ioreg_health(&no_volts), (None, None));
         assert_eq!(ioreg_health(&Plist::Array(vec![])), (None, None));
+    }
+
+    /// Rule 56 (#244): `pmset` and `powerprofilesctl` output read the same with a byte order mark,
+    /// with CRLF line ends, and with both; a setting the decoder does not know is skipped.
+    #[test]
+    fn a_bom_crlf_or_unknown_key_changes_nothing() {
+        use crate::pro::sysfmt::as_edited;
+        let batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t85%; discharging; 4:12 remaining present: true\n";
+        let custom = "AC Power:\n futuresetting        7\n sleep                0\n displaysleep         10\nBattery Power:\n sleep                1\n";
+        let profiles = "  performance:\n    CpuDriver:\tamd_pstate\n\n* balanced:\n    CpuDriver:\tamd_pstate\n";
+        let low = "System-wide power settings:\n lowpowermode 1\n";
+        for (((b, c), p), l) in as_edited(batt).into_iter().zip(as_edited(custom)).zip(as_edited(profiles)).zip(as_edited(low)) {
+            assert_eq!(parse_pmset_batt(&b), parse_pmset_batt(batt));
+            assert_eq!(parse_pmset_custom(&c), parse_pmset_custom(custom));
+            assert_eq!(parse_profiles(&p), parse_profiles(profiles));
+            assert_eq!(pmset_low_power(&l), Some(true));
+        }
+        let rows = pmset_policy(&parse_pmset_custom(custom));
+        assert_eq!(rows.iter().map(|r| r.name).collect::<Vec<_>>(), ["Sleep after", "Display sleep after"]);
     }
 }

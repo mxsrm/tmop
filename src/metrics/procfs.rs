@@ -5,6 +5,7 @@
 use super::common::{pick_cpu_temp, Ticks, HWMON_CPU_LABELS};
 use super::{DiskDrive, DiskSample, GpuAdapter, GpuRead, GpuSample, GpuTempKind, MemorySample, ThermalSample};
 use crate::pro::mounts::Mount;
+use crate::pro::sysfmt::without_bom;
 use std::time::Duration;
 
 /// One `cpu`/`cpuN` line of `/proc/stat` as [`Ticks`]: idle = idle + iowait; kernel = system + irq
@@ -18,6 +19,7 @@ fn stat_ticks(fields: &[u64]) -> Ticks {
 
 /// `/proc/stat`: the aggregate `cpu` line and each `cpuN` line as (N, ticks), in file order.
 pub fn parse_stat(text: &str) -> (Option<Ticks>, Vec<(u32, Ticks)>) {
+    let text = without_bom(text);
     let (mut total, mut cores) = (None, Vec::new());
     for line in text.lines() {
         let mut it = line.split_ascii_whitespace();
@@ -38,6 +40,7 @@ pub fn parse_stat(text: &str) -> (Option<Ticks>, Vec<(u32, Ticks)>) {
 /// `/proc/meminfo` (kB values). None without `MemTotal`. `MemAvailable` (kernel 3.14+) falls back to
 /// free + buffers + cached; cached = Cached + Buffers + SReclaimable (what `free` calls buff/cache).
 pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
+    let text = without_bom(text);
     let get = |key: &str| {
         text.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
@@ -66,6 +69,7 @@ pub fn parse_meminfo(text: &str) -> Option<MemorySample> {
 /// The processor's name from `/proc/cpuinfo`: "model name" (x86, some arm64 kernels), else
 /// "Hardware" or "Processor" (32-bit ARM), else the Arm core named by "CPU implementer" / "CPU part".
 pub fn cpuinfo_name(text: &str) -> Option<String> {
+    let text = without_bom(text);
     let field = |key: &str| {
         text.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
@@ -104,6 +108,7 @@ pub fn cpuinfo_name(text: &str) -> Option<String> {
 
 /// "cpu MHz" of each processor in `/proc/cpuinfo`, keyed by its "processor" number.
 pub fn cpuinfo_mhz(text: &str) -> Vec<(u32, u32)> {
+    let text = without_bom(text);
     let mut out = Vec::new();
     let mut cpu = None;
     for l in text.lines() {
@@ -163,6 +168,7 @@ pub fn looks_whole(name: &str) -> bool {
 /// The disks `/proc/diskstats` totals should count: whole devices (`whole(name)`, normally
 /// membership of `/sys/block`) that are physical; the stacked ones only when there is none.
 pub fn parse_diskstats(text: &str, whole: impl Fn(&str) -> bool) -> Vec<DiskStat> {
+    let text = without_bom(text);
     let all: Vec<DiskStat> = text
         .lines()
         .filter_map(|l| {
@@ -281,6 +287,7 @@ pub fn net_counters(ifs: &[NetIf]) -> (Vec<(String, u64, u64)>, u64) {
 /// A sysfs temperature (`temp*_input`, `thermal_zone*/temp`) in millidegrees as °C. None for
 /// readings no working sensor reports (0, negative, above 200 °C).
 pub fn millideg(text: &str) -> Option<f32> {
+    let text = without_bom(text);
     let c = text.trim().parse::<i64>().ok()? as f32 / 1000.0;
     (c > 0.0 && c <= 200.0).then_some(c)
 }
@@ -507,12 +514,14 @@ pub fn gpu_poll(p: GpuPower, since: Option<Duration>, busy: bool) -> GpuPoll {
 
 /// `/proc/uptime`: seconds since boot (first field).
 pub fn parse_uptime(text: &str) -> Option<Duration> {
+    let text = without_bom(text);
     let s = text.split_ascii_whitespace().next()?.parse::<f64>().ok()?;
     (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s))
 }
 
 /// `/proc/sys/fs/file-nr`: allocated minus free file handles (free is 0 since Linux 2.6).
 pub fn parse_file_nr(text: &str) -> Option<usize> {
+    let text = without_bom(text);
     let mut f = text.split_ascii_whitespace().map(|v| v.parse::<usize>().ok());
     let (alloc, free) = (f.next()??, f.next().flatten().unwrap_or(0));
     Some(alloc.saturating_sub(free))
@@ -520,6 +529,7 @@ pub fn parse_file_nr(text: &str) -> Option<usize> {
 
 /// `/proc/loadavg`: the total of "running/total" scheduling entities, i.e. all threads.
 pub fn parse_loadavg_threads(text: &str) -> Option<usize> {
+    let text = without_bom(text);
     text.split_ascii_whitespace().nth(3)?.split_once('/')?.1.parse().ok()
 }
 
@@ -548,18 +558,8 @@ mod tests {
         }
     }
 
-    const STAT: &str = "cpu  1183823 92 471691 34746123 37962 0 55759 0 0 0
-cpu0 72012 54 32251 2161026 3036 0 25891 0 0 0
-cpu1 69021 0 26773 2178740 3792 0 10254 0 0 0
-cpu3 70383 3 26442 2178627 3854 0 4464 7 0 0
-intr 123456 0 0
-ctxt 987654
-btime 1761400000
-processes 60571
-procs_running 1
-procs_blocked 0
-softirq 1 2 3
-";
+    /// `/proc/stat`, hand-written in the kernel's layout (see `tests/fixtures/README.md`).
+    const STAT: &str = include_str!("../../tests/fixtures/linux/proc_stat.txt");
 
     #[test]
     fn stat_lines_map_to_windows_style_ticks() {
@@ -602,19 +602,8 @@ softirq 1 2 3
         assert!((busy - 8.0).abs() < 1e-3 && (kern - 3.0).abs() < 1e-3, "{busy} {kern}");
     }
 
-    const MEMINFO: &str = "MemTotal:       16303580 kB
-MemFree:         9812516 kB
-MemAvailable:   13512300 kB
-Buffers:          101236 kB
-Cached:          3570440 kB
-SwapCached:            0 kB
-SReclaimable:     211848 kB
-SwapTotal:       4194304 kB
-SwapFree:        4094304 kB
-CommitLimit:    12346092 kB
-Committed_AS:    3866784 kB
-HugePages_Total:       0
-";
+    /// `/proc/meminfo`, hand-written in the kernel's layout (see `tests/fixtures/README.md`).
+    const MEMINFO: &str = include_str!("../../tests/fixtures/linux/proc_meminfo.txt");
 
     #[test]
     fn meminfo_fields() {
@@ -632,11 +621,13 @@ HugePages_Total:       0
         assert!(parse_meminfo("MemFree: 1 kB\n").is_none());
     }
 
+    /// Two x86 processors of `/proc/cpuinfo`, hand-written (the model name is a made-up one).
+    const CPUINFO_X86: &str = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Example 8-Core Processor\ncpu MHz\t\t: 4699.871\n\nprocessor\t: 1\nmodel name\t: Example 8-Core Processor\ncpu MHz\t\t: 3000.000\n";
+
     #[test]
     fn cpuinfo_names_and_clocks() {
-        let x86 = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 7 9800X3D 8-Core Processor\ncpu MHz\t\t: 4699.871\n\nprocessor\t: 1\nmodel name\t: AMD Ryzen 7 9800X3D 8-Core Processor\ncpu MHz\t\t: 3000.000\n";
-        assert_eq!(cpuinfo_name(x86).as_deref(), Some("AMD Ryzen 7 9800X3D 8-Core Processor"));
-        assert_eq!(cpuinfo_mhz(x86), vec![(0, 4700), (1, 3000)]);
+        assert_eq!(cpuinfo_name(CPUINFO_X86).as_deref(), Some("Example 8-Core Processor"));
+        assert_eq!(cpuinfo_mhz(CPUINFO_X86), vec![(0, 4700), (1, 3000)]);
         let pi = "processor\t: 0\nBogoMIPS\t: 108.00\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU part\t: 0xd08\n\nHardware\t: \nModel\t\t: Raspberry Pi 4 Model B Rev 1.4\n";
         assert_eq!(cpuinfo_name(pi).as_deref(), Some("Cortex-A72"));
         assert!(cpuinfo_mhz(pi).is_empty());
@@ -644,15 +635,8 @@ HugePages_Total:       0
         assert_eq!(cpuinfo_name("CPU implementer\t: 0x99\nCPU part\t: 0x1\n"), None);
     }
 
-    const DISKSTATS: &str = "   1       0 ram0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-   7       0 loop0 7368 0 1403580 28922 0 0 0 0 0 3180 28922 0 0 0 0 0 0
-   8       0 sda 1536 489 184802 422 0 0 0 0 0 1000 422 0 0 0 0 0 0
-   8       1 sda1 1400 489 180000 400 0 0 0 0 0 900 400 0 0 0 0 0 0
- 259       0 nvme0n1 81355 13260 3389106 67259 519361 432832 16839248 2074221 0 408500 2384742
- 259       1 nvme0n1p1 100 0 2000 10 0 0 0 0 0 10 10
- 253       0 dm-0 90000 0 3000000 70000 600000 0 16000000 2000000 0 400000 2070000 0 0 0 0
-  11       0 sr0 1 0 8 0 0 0 0 0 0 1 0
-";
+    /// `/proc/diskstats`, hand-written in the kernel's layout (see `tests/fixtures/README.md`).
+    const DISKSTATS: &str = include_str!("../../tests/fixtures/linux/proc_diskstats.txt");
 
     #[test]
     fn diskstats_counts_whole_physical_disks_only() {
@@ -878,5 +862,43 @@ HugePages_Total:       0
         assert_eq!(parse_file_nr("x"), None);
         assert_eq!(parse_loadavg_threads("1.50 4.79 5.75 1/608 60571\n"), Some(608));
         assert_eq!(parse_loadavg_threads("1.50 4.79"), None);
+    }
+
+    /// Rule 56 (#244): the same files with a byte order mark, with CRLF line ends, and with both
+    /// read the same values, and a line whose key the decoder does not know (a newer kernel's, or
+    /// one translated by a tool that copied the file) is skipped: it neither hides nor replaces a
+    /// known value, and is never read as 0.
+    #[test]
+    fn a_bom_crlf_or_unknown_key_changes_nothing() {
+        use crate::pro::sysfmt::as_edited;
+        let whole = |n: &str| ["sda", "nvme0n1", "dm-0", "loop0", "sr0", "ram0"].contains(&n);
+        for (name, text) in [("stat", STAT), ("meminfo", MEMINFO), ("diskstats", DISKSTATS), ("cpuinfo", CPUINFO_X86)] {
+            for t in as_edited(text) {
+                assert_eq!(parse_stat(&t), parse_stat(text), "{name}");
+                assert_eq!(format!("{:?}", parse_meminfo(&t)), format!("{:?}", parse_meminfo(text)), "{name}");
+                assert_eq!(parse_diskstats(&t, whole), parse_diskstats(text, whole), "{name}");
+                assert_eq!((cpuinfo_name(&t), cpuinfo_mhz(&t)), (cpuinfo_name(text), cpuinfo_mhz(text)), "{name}");
+            }
+        }
+        for t in as_edited("65500\n") {
+            assert_eq!(millideg(&t), Some(65.5));
+        }
+        for t in as_edited("22868.05 347728.41\n") {
+            assert_eq!(parse_uptime(&t), Some(Duration::from_secs_f64(22868.05)));
+        }
+        for t in as_edited("1888\t0\t9223372036854775807\n") {
+            assert_eq!(parse_file_nr(&t), Some(1888));
+        }
+        for t in as_edited("1.50 4.79 5.75 1/608 60571\n") {
+            assert_eq!(parse_loadavg_threads(&t), Some(608));
+        }
+        // Unknown and translated keys, before and after the known ones.
+        let odd = format!("Speicher gesamt:   999 kB\nMemTotalX:    1 kB\n{MEMINFO}Zswap:   5 kB\nMemAvailable2: 7 kB\n");
+        assert_eq!(format!("{:?}", parse_meminfo(&odd)), format!("{:?}", parse_meminfo(MEMINFO)));
+        assert!(parse_meminfo("Speicher gesamt: 999 kB\nMemFree: 1 kB\n").is_none(), "no MemTotal: no reading, not 0");
+        let odd = format!("cpu_freq 1 2 3 4 5\ncpux 1 2 3 4\nCPU 9 9 9 9\n{STAT}");
+        assert_eq!(parse_stat(&odd), parse_stat(STAT));
+        let odd = format!("Modellname\t: Anderer Name\n{CPUINFO_X86}Prozessortakt\t: 1.0\n");
+        assert_eq!((cpuinfo_name(&odd), cpuinfo_mhz(&odd)), (cpuinfo_name(CPUINFO_X86), cpuinfo_mhz(CPUINFO_X86)));
     }
 }
