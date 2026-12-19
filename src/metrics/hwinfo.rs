@@ -11,7 +11,7 @@ use super::GpuTempKind;
 pub struct Reading {
     /// The sensor's name as the user may have renamed it, else HWiNFO's.
     pub sensor: String,
-    /// HWiNFO's own name of the sensor ("GPU [#0]: NVIDIA GeForce RTX 5070: "), whatever the user
+    /// HWiNFO's own name of the sensor ("GPU [#0]: Example GPU: "), whatever the user
     /// calls it.
     pub sensor_orig: String,
     pub label: String,
@@ -144,7 +144,7 @@ pub fn cpu_package_power(readings: &[Reading]) -> Option<f32> {
         if !r.value.is_finite() || !(0.0..=1000.0).contains(&r.value) {
             continue;
         }
-        // "CPU [#0]: AMD Ryzen 7 9800X3D: Enhanced" -> "CPU [#0]"; a CPU has several sensors.
+        // "CPU [#0]: Example CPU: Enhanced" -> "CPU [#0]"; a CPU has several sensors.
         let Some(cpu) = r.sensor_orig.split(':').next().filter(|s| s.trim_start().get(..3).is_some_and(|p| p.eq_ignore_ascii_case("cpu"))) else { continue };
         if seen.contains(&cpu) {
             continue;
@@ -203,7 +203,7 @@ pub fn read() -> Result<Vec<Reading>, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const S_SIZE: usize = 264 + 8; // larger than the fixed layout on purpose
@@ -257,6 +257,80 @@ mod tests {
         b
     }
 
+    /// HWiNFO's shared memory laid out by hand as its SDK documents `HWiNFO_SENSORS_SHARED_MEM2`
+    /// (packed, little-endian; nothing captured: HWiNFO does not run on the capturing machine): a
+    /// 44-byte header ("HWiS", version 2, revision, poll time as a 64-bit `time_t`, then offset,
+    /// size and count of the sensor and of the reading elements), sensor elements of 264 bytes
+    /// (id, instance, HWiNFO's name and the user's, 128 bytes each) and reading elements of 316
+    /// bytes (type, sensor index, id, HWiNFO's label and the user's, 128 bytes each, the unit in
+    /// 16, then value, minimum, maximum and average as doubles). Names are neutral; the poll time
+    /// is 2020-01-01. Two sensors (a CPU and a GPU) and readings of temperatures, power, a clock
+    /// and a usage, some renamed by the user and one of a sensor index past the sensors.
+    pub(crate) fn documented_image() -> Vec<u8> {
+        const SENSOR: usize = 264;
+        const READING: usize = 316;
+        let sensors = [(0xF000_0300u32, "CPU [#0]: Example CPU: Enhanced", ""), (0xE000_0000, "GPU [#0]: Example GPU: ", "My GPU")];
+        // (type, sensor index, HWiNFO's label, the user's label, unit, value)
+        type Row<'a> = (u32, u32, &'a str, &'a str, &'a [u8], f64);
+        let readings: [Row; 7] = [
+            (1, 0, "CPU (Tctl/Tdie)", "", b"\xB0C", 61.25),
+            (1, 0, "CPU Package", "", b"\xB0C", 58.5),
+            (5, 0, "CPU Package Power", "", b"W", 42.75),
+            (6, 0, "Core 0 Clock (perf #1)", "", b"MHz", 4_650.0),
+            (1, 1, "GPU Temperature", "Card", "\u{b0}C".as_bytes(), 47.0),
+            (1, 1, "GPU Memory Junction Temperature", "", b"\xB0C", 56.0),
+            (7, 9, "Total Activity", "", b"%", 3.0),
+        ];
+        let (s_off, r_off) = (HEADER, HEADER + sensors.len() * SENSOR);
+        let mut b = vec![0u8; r_off + readings.len() * READING];
+        put(&mut b, 0, b"HWiS");
+        put(&mut b, 4, &2u32.to_le_bytes());
+        put(&mut b, 8, &1u32.to_le_bytes());
+        put(&mut b, 12, &1_577_836_800i64.to_le_bytes());
+        for (at, v) in [(20, s_off), (24, SENSOR), (28, sensors.len()), (32, r_off), (36, READING), (40, readings.len())] {
+            put(&mut b, at, &(v as u32).to_le_bytes());
+        }
+        for (i, (id, orig, user)) in sensors.iter().enumerate() {
+            let o = s_off + i * SENSOR;
+            put(&mut b, o, &id.to_le_bytes());
+            put(&mut b, o + 8, orig.as_bytes());
+            put(&mut b, o + 136, user.as_bytes());
+        }
+        for (i, (kind, sensor, orig, user, unit, v)) in readings.iter().enumerate() {
+            let o = r_off + i * READING;
+            put(&mut b, o, &kind.to_le_bytes());
+            put(&mut b, o + 4, &sensor.to_le_bytes());
+            put(&mut b, o + 8, &(i as u32).to_le_bytes());
+            put(&mut b, o + 12, orig.as_bytes());
+            put(&mut b, o + 140, user.as_bytes());
+            put(&mut b, o + 268, unit);
+            for k in 0..4 {
+                put(&mut b, o + 284 + k * 8, &v.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// The documented layout, hand-written: every reading read as laid out, the CPU and GPU
+    /// temperatures and the package power picked; cut anywhere short of its end it is no reading
+    /// at all (an error), never a part of it.
+    #[test]
+    fn hwinfo_documented_layout_hand_written() {
+        let b = documented_image();
+        let r = parse(&b).unwrap();
+        assert_eq!(r.len(), 7);
+        assert_eq!((r[4].sensor.as_str(), r[4].sensor_orig.as_str(), r[4].label.as_str(), r[4].label_orig.as_str()), ("My GPU", "GPU [#0]: Example GPU: ", "Card", "GPU Temperature"));
+        assert_eq!((r[0].unit.as_str(), r[4].unit.as_str()), ("\u{b0}C", "\u{b0}C"));
+        assert_eq!(r[6].sensor, "", "a sensor index past the sensors names none");
+        assert_eq!(cpu_temp(&r), Some(("CPU Package".into(), 58.5)), "the package first");
+        assert_eq!(cpu_package_power(&r), Some(42.75));
+        let gpu: Vec<(GpuTempKind, f32)> = gpu_temps(&r).iter().map(|g| (g.kind, g.c)).collect();
+        assert_eq!(gpu, [(GpuTempKind::Gpu, 47.0), (GpuTempKind::MemoryJunction, 56.0)]);
+        for cut in 0..b.len() {
+            assert!(parse(&b[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+
     #[test]
     fn hwinfo_parse_synthetic() {
         let b = synth(
@@ -291,7 +365,7 @@ mod tests {
                 (1, 2, "GPU Temperature", c, 40.0),
                 (1, 3, "CPU Package", c, 66.0),
             ],
-            &[("GPU [#0]: NVIDIA GeForce RTX 5070: ", ""), ("GPU [#1]: AMD Radeon RX 7900 XTX: ", "My card"), ("Drive: Samsung SSD", "GPU-looking rename"), ("CPU [#0]: AMD Ryzen", "")],
+            &[("GPU [#0]: Example GPU: ", ""), ("GPU [#1]: AMD Radeon RX 7900 XTX: ", "My card"), ("Drive: Samsung SSD", "GPU-looking rename"), ("CPU [#0]: AMD Ryzen", "")],
         );
         let r = parse(&b).unwrap();
         assert_eq!((r[1].label.as_str(), r[1].label_orig.as_str()), ("Hot", "GPU Hot Spot Temperature"));
@@ -336,7 +410,7 @@ mod tests {
                 (5, 3, "GPU Package Power", b"W", 200.0),
                 (5, 4, "CPU Package Power", b"W", 30.0),
             ],
-            &[("CPU [#0]: AMD Ryzen 7 9800X3D: Enhanced", ""), ("CPU [#0]: AMD Ryzen 7 9800X3D: C-State Residency", ""), ("CPU [#1]: AMD EPYC: Enhanced", "Second"), ("GPU [#0]: NVIDIA", ""), ("ACPI: Embedded", "")],
+            &[("CPU [#0]: Example CPU: Enhanced", ""), ("CPU [#0]: Example CPU: C-State Residency", ""), ("CPU [#1]: AMD EPYC: Enhanced", "Second"), ("GPU [#0]: NVIDIA", ""), ("ACPI: Embedded", "")],
         );
         let r = parse(&b).unwrap();
         // CPU #0 once, CPU #1 under its renamed label; not the core, the GPU, a temperature or a non-CPU sensor.

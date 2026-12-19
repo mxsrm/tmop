@@ -80,7 +80,9 @@ fn physical_disk_counters_captured() {
     let disks = crate::metrics::common::pdh_disks(&idle, &read_rate, &[]);
     assert_eq!(disks.len(), 1);
     assert_eq!((disks[0].0, disks[0].1.as_str()), (0, "C:"));
-    assert!((disks[0].2 - 1.359_071_8).abs() < 1e-4 && (disks[0].3 - 4091.898).abs() < 1e-2);
+    assert!((disks[0].2 - 1.359_071_8).abs() < 1e-4 && (disks[0].3.unwrap() - 4091.898).abs() < 1e-2);
+    // No write counter given: no write rate, not 0 (rule 55).
+    assert_eq!(disks[0].4, None);
 }
 
 #[test]
@@ -348,7 +350,7 @@ fn every_capture_cut_short() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows");
     let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
     files.sort();
-    assert_eq!(files.len(), 20, "a new capture: add it here and to tests/fixtures/README.md");
+    assert_eq!(files.len(), 32, "a new capture: add it here and to tests/fixtures/README.md");
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let file = std::fs::read(&path).unwrap();
@@ -375,8 +377,35 @@ fn every_capture_cut_short() {
             let _ = decode_storage_descriptor(b);
             let _ = decode_if_table(b);
             let _ = crate::process::windecode::decode_processes(b, base).count();
+            let _ = (decode_system_times(b), decode_volume_space(b), decode_page_reads(b, count.min(cut)));
+            let _ = (crate::process::windecode::decode_command_line(b, base), crate::process::windecode::decode_architecture(b), crate::process::windecode::decode_creation_time(b));
             // The fixed structures: whole or no reading.
             match name.as_str() {
+                "system_times.bin" => assert_eq!(decode_system_times(b), None),
+                "volume_space.bin" => assert_eq!(decode_volume_space(b), None),
+                "process_times.bin" => assert_eq!(crate::process::windecode::decode_creation_time(b), None),
+                "process_architecture.bin" => assert_eq!(crate::process::windecode::decode_architecture(b), ""),
+                // The text whole or no reading, never a part of it.
+                "process_command_line.bin" => {
+                    let part = crate::process::windecode::decode_command_line(b, base);
+                    assert!(part.is_none() || part == crate::process::windecode::decode_command_line(whole, base), "cut at {cut}: {part:?}");
+                    assert_eq!(part.is_some(), cut >= crate::process::windecode::UNICODE_STRING + 2 * fixture::NEUTRAL_COMMAND_LINE.len(), "cut at {cut}");
+                }
+                "system_performance_information.bin" => {
+                    let (reads, pages) = decode_page_reads(b, count);
+                    assert!(reads.is_none() || cut >= 88, "cut at {cut}");
+                    assert!(pages.is_none() || cut >= 84, "cut at {cut}");
+                }
+                // Each registry value's data cut short.
+                n if n.starts_with("registry_") => {
+                    for (_, _, ty, data) in fixture::decode_registry(whole) {
+                        let short = (ty, data[..cut.min(data.len())].to_vec());
+                        let (_, _, _) = (reg_string(&short), reg_size(&short), reg_mhz(&short));
+                        if cut < data.len() && ty == REG_QWORD {
+                            assert_eq!(reg_size(&short), None);
+                        }
+                    }
+                }
                 "memory_status.bin" => assert_eq!(decode_memory(b, None), None),
                 "performance_information.bin" => assert_eq!(decode_memory(&bytes_of("memory_status.bin"), Some(b)).unwrap().cached, None),
                 "disk_performance.bin" => assert_eq!(decode_disk_performance(b), None),
@@ -473,10 +502,19 @@ fn fixtures_hold_no_machine_data() {
             || WINDOWS_PROGRAMS.contains(&s)
             || s.trim() == "Partmgr" // DISK_PERFORMANCE.StorageManagerName
             || s.strip_prefix("app").and_then(|s| s.strip_suffix(".exe")).is_some_and(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_digit()))
+            || s == NEUTRAL_COMMAND_LINE
+            || crate::pro::drivers::windecode::fixture::WINDOWS_DRIVERS.contains(&s)
+            || s.strip_prefix("driver").is_some_and(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_digit()))
+            || s == r"\SystemRoot\System32\drivers\disk.sys"
     };
-    for entry in std::fs::read_dir(dir).unwrap() {
+    for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let b = std::fs::read(&path).unwrap();
+        // The registry captures are checked value by value below: their length fields can read as
+        // characters and run into the text.
+        if path.file_name().unwrap().to_string_lossy().starts_with("registry_") {
+            continue;
+        }
         for start in [0, 1] {
             let mut run = String::new();
             for u in units(&b[start.min(b.len())..]).chain([0]) {
@@ -488,6 +526,60 @@ fn fixtures_hold_no_machine_data() {
                     }
                 }
             }
+        }
+    }
+    // The captures of the second part (#244): registry values only those the readers ask for,
+    // under numbered subkeys, with neutral or Windows' own driver names and the neutral clock; the
+    // command line neutral at the neutral address; the process's creation time the neutral date;
+    // no ASCII text in any of them.
+    for name in ["registry_cpu_mhz.bin", "registry_display_class.bin"] {
+        for (subkey, value, ty, data) in decode_registry(read(&load(name)).2) {
+            assert!(subkey.is_empty() || subkey.len() == 4 && subkey.bytes().all(|c| c.is_ascii_digit()), "{name}: subkey {subkey:?}");
+            assert!(REGISTRY_VALUE_NAMES.contains(&value.as_str()), "{name}: value {value:?}");
+            if let Some(s) = reg_string(&(ty, data.clone())) {
+                let neutral = s.strip_prefix("Display adapter ").is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()));
+                assert!(neutral || WINDOWS_DISPLAY_DRIVERS.contains(&s.as_str()), "{name}: {s:?}");
+            }
+            match value.as_str() {
+                "~MHz" => assert_eq!(reg_mhz(&(ty, data)), Some(NEUTRAL_BASE_MHZ)),
+                "HardwareInformation.qwMemorySize" => assert!(reg_size(&(ty, data)).is_some_and(|v| v <= 1 << 32 || v == NEUTRAL_VRAM)),
+                _ => {}
+            }
+        }
+    }
+    // The volume: the neutral size, the free space in whole GiB.
+    let v = bytes_of("volume_space.bin");
+    assert_eq!(u64_at(&v, 8), Some(NEUTRAL_VOLUME));
+    assert!(u64_at(&v, 0).is_some_and(|f| f % (1 << 30) == 0 && f < NEUTRAL_VOLUME));
+    // The display class: no Windows driver twice.
+    let class = decode_registry(read(&load("registry_display_class.bin")).2);
+    let descs: Vec<String> = class.iter().filter(|r| r.1 == "DriverDesc").filter_map(|r| reg_string(&(r.2, r.3.clone()))).filter(|d| WINDOWS_DISPLAY_DRIVERS.contains(&d.as_str())).collect();
+    assert!(descs.iter().enumerate().all(|(i, d)| !descs[..i].contains(d)), "{descs:?}");
+    // The driver list: every renamed driver after every Windows one.
+    let file = load("services_drivers.bin");
+    let names: Vec<String> = crate::pro::drivers::windecode::decode_services(read(&file).2, read(&file).0, read(&file).1).into_iter().map(|s| s.name).collect();
+    let first_renamed = names.iter().position(|n| n.starts_with("driver")).unwrap_or(names.len());
+    assert!(names[first_renamed..].iter().all(|n| n.starts_with("driver")), "{names:?}");
+    assert_eq!(read(&load("process_command_line.bin")).0, NEUTRAL_BASE);
+    // The driver list: Windows' drivers and renamed ones, each display name its name.
+    let file = load("services_drivers.bin");
+    let (base, count, b) = read(&file);
+    assert_eq!(base, NEUTRAL_BASE);
+    for s in crate::pro::drivers::windecode::decode_services(b, base, count) {
+        assert_eq!(s.display, s.name);
+    }
+    let times = bytes_of("process_times.bin");
+    assert_eq!((u64_at(&times, 0), u64_at(&times, 8)), (Some(NEUTRAL_FILETIME), Some(0)));
+    // Kernel and user time: durations of the capturing test, under an hour, no date.
+    let hour = 3600 * 10_000_000u64;
+    assert!([16, 24].iter().all(|&o| u64_at(&times, o).is_some_and(|t| t < hour)), "a time in process_times.bin");
+    assert_eq!(times.len(), crate::process::windecode::PROCESS_TIMES);
+    for name in ["system_times.bin", "system_performance_information.bin", "volume_space.bin", "process_command_line.bin", "process_architecture.bin", "process_times.bin", "registry_cpu_mhz.bin", "registry_display_class.bin", "system_power_status.bin", "system_battery_state.bin", "services_drivers.bin", "service_config_disk.bin"] {
+        let b = bytes_of(name);
+        let mut run = 0;
+        for (i, c) in b.iter().enumerate() {
+            run = if (b' '..=b'~').contains(c) { run + 1 } else { 0 };
+            assert!(run < 4, "{name}: ASCII text at byte {i}");
         }
     }
 }
@@ -546,4 +638,100 @@ fn rule_53_boundaries() {
     let one = encode(0, &[Rec { pid: 9, parent: 4, name: None, threads: &[] }]);
     assert_eq!(one.len(), RECORD);
     assert_eq!(decode_processes(&one, 0).map(|r| r.pid).collect::<Vec<_>>(), [9]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second part of #244: system times, hard-fault counters, volume space, registry values.
+
+#[test]
+fn system_times_captured() {
+    let t = decode_system_times(&bytes_of("system_times.bin")).unwrap();
+    assert_eq!((t.idle, t.kernel, t.user), (23_086_439_218_750, 24_641_543_593_750, 2_197_042_187_500));
+    assert!(t.idle <= t.kernel, "the kernel time counts the idle time");
+}
+
+#[test]
+fn page_reads_captured() {
+    let file = load("system_performance_information.bin");
+    let (_, filled, b) = read(&file);
+    assert_eq!(filled, b.len());
+    assert_eq!(decode_page_reads(b, filled), (Some(33_532_509), Some(346_344_106)));
+    // A reply that stops before the counters: no reading, not 0.
+    assert_eq!(decode_page_reads(b, 84), (None, Some(346_344_106)));
+    assert_eq!(decode_page_reads(b, 80), (None, None));
+}
+
+#[test]
+fn volume_space_captured() {
+    // Scrubbed to 1 TiB with 195 GiB free (`fixture::scrub_volume_space`).
+    let (used, total) = decode_volume_space(&bytes_of("volume_space.bin")).unwrap();
+    assert_eq!((used, total), ((1024 - 195) << 30, 1 << 40));
+}
+
+/// Free and size as `GetDiskFreeSpaceExW` gives them, hand-written: no medium, and more free than
+/// the size (not what Windows writes) are no reading; a full volume is.
+#[test]
+fn volume_space_hand_written() {
+    let v = |free: u64, total: u64| decode_volume_space(&[free.to_le_bytes(), total.to_le_bytes()].concat());
+    assert_eq!(v(0, 0), None);
+    assert_eq!(v(11, 10), None);
+    assert_eq!(v(0, 10), Some((10, 10)));
+    assert_eq!(v(10, 10), Some((0, 10)));
+}
+
+/// The registry values captured: the base clock (scrubbed to the neutral one) and the display
+/// class, in which only the two GPUs give a size (the virtual adapter and Windows' remote display
+/// adapters give none).
+#[test]
+fn registry_values_captured() {
+    use fixture::{decode_registry, display_class, NEUTRAL_BASE_MHZ, NEUTRAL_VRAM};
+    let file = load("registry_cpu_mhz.bin");
+    let (_, count, b) = read(&file);
+    let mhz = decode_registry(b);
+    assert_eq!(mhz.len(), count);
+    assert_eq!(reg_mhz(&(mhz[0].2, mhz[0].3.clone())), Some(NEUTRAL_BASE_MHZ));
+    let file = load("registry_display_class.bin");
+    let (_, count, b) = read(&file);
+    let records = decode_registry(b);
+    assert_eq!(records.len(), count);
+    let keys = display_class(&records);
+    assert_eq!(keys.len(), 4);
+    assert_eq!(display_driver_memory(&keys), [("Display adapter 0".to_string(), NEUTRAL_VRAM), ("Display adapter 1".to_string(), 512 << 20)]);
+    // The 32-bit size of the larger one is capped below 4 GiB: the 64-bit one is read first.
+    assert_eq!(keys[0].memory_size.as_ref().and_then(reg_size), Some(0xFFF0_0000));
+}
+
+/// Registry values hand-written from the documented value types (`REG_*`): what an older display
+/// driver writes (the size as 4 or 8 bytes of `REG_BINARY`, or a `REG_DWORD`), a key that is not
+/// a numbered adapter, and values of the wrong type or cut short.
+#[test]
+fn registry_values_hand_written() {
+    let sz = |s: &str| (REG_SZ, s.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>());
+    let key = |subkey: &str, desc: Option<RegRaw>, qw: Option<RegRaw>, dw: Option<RegRaw>| DisplayClassKey { subkey: subkey.into(), driver_desc: desc, qw_memory_size: qw, memory_size: dw };
+    let keys = [
+        key("0000", Some(sz("Old adapter")), None, Some((REG_BINARY, 256u32.to_le_bytes().to_vec()))),
+        key("0001", Some(sz("Newer adapter")), None, Some((REG_BINARY, (5u64 << 30).to_le_bytes().to_vec()))),
+        key("0002", Some(sz("Dword adapter")), Some((REG_QWORD, vec![1, 2])), Some((REG_DWORD, 64u32.to_le_bytes().to_vec()))),
+        key("Properties", Some(sz("Not an adapter")), Some((REG_QWORD, 1u64.to_le_bytes().to_vec())), None),
+        key("0003", Some((REG_DWORD, 7u32.to_le_bytes().to_vec())), Some((REG_QWORD, 1u64.to_le_bytes().to_vec())), None),
+        key("0004", Some(sz("  ")), Some((REG_QWORD, 1u64.to_le_bytes().to_vec())), None),
+        key("0005", Some(sz("No size")), None, Some((REG_BINARY, vec![1, 2, 3]))),
+    ];
+    assert_eq!(
+        display_driver_memory(&keys),
+        [("Old adapter".to_string(), 256), ("Newer adapter".to_string(), 5 << 30), ("Dword adapter".to_string(), 64)]
+    );
+    // The base clock: a DWORD, a QWORD or a number in a string; 0, too large, cut short or of
+    // another type is no reading.
+    assert_eq!(reg_mhz(&(REG_DWORD, 3400u32.to_le_bytes().to_vec())), Some(3400));
+    assert_eq!(reg_mhz(&(REG_QWORD, 3400u64.to_le_bytes().to_vec())), Some(3400));
+    assert_eq!(reg_mhz(&sz(" 3400 ")), Some(3400));
+    assert_eq!(reg_mhz(&(REG_DWORD, 0u32.to_le_bytes().to_vec())), None);
+    assert_eq!(reg_mhz(&(REG_QWORD, (1u64 << 32).to_le_bytes().to_vec())), None);
+    assert_eq!(reg_mhz(&(REG_QWORD, ((1u64 << 32) + 3400).to_le_bytes().to_vec())), None, "not cut to its low 32 bits");
+    assert_eq!(reg_mhz(&(REG_DWORD, vec![0x48, 0x0d])), None);
+    assert_eq!(reg_mhz(&(REG_BINARY, 3400u32.to_le_bytes().to_vec())), None);
+    // A string without its NUL, and one with text after the NUL.
+    assert_eq!(reg_string(&(REG_SZ, "ab".encode_utf16().flat_map(|u| u.to_le_bytes()).collect())), Some("ab".into()));
+    assert_eq!(reg_string(&(REG_SZ, "a\0b".encode_utf16().flat_map(|u| u.to_le_bytes()).collect())), Some("a".into()));
 }

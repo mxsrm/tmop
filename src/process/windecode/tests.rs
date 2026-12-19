@@ -229,3 +229,69 @@ fn hand_written_records() {
     // The same buffer read at another base address: every name is outside it.
     assert!(decode_processes(&buf, base + 1_000_000).skip(2).all(|r| r.name.starts_with("Process ")));
 }
+
+// ---------------------------------------------------------------------------------------------
+// One process's details (#244, second part).
+
+use crate::metrics::windecode::fixture::{load, read, NEUTRAL_BASE, NEUTRAL_COMMAND_LINE, NEUTRAL_FILETIME};
+
+#[test]
+fn command_line_captured() {
+    let file = load("process_command_line.bin");
+    let (base, _, b) = read(&file);
+    assert_eq!(base, NEUTRAL_BASE);
+    assert_eq!(decode_command_line(b, base).as_deref(), Some(NEUTRAL_COMMAND_LINE));
+    // Read at another address the pointer is outside the buffer: no reading.
+    assert_eq!(decode_command_line(b, base + 0x1000), None);
+    assert_eq!(decode_command_line(b, 0), None);
+}
+
+/// A command line hand-written in the reply's layout: an empty one, one whose length runs past
+/// the buffer, and one of an odd number of bytes (a broken reply: the last byte is not read).
+#[test]
+fn command_line_hand_written() {
+    let reply = |len: u16, text: &str| {
+        let mut b = vec![0u8; UNICODE_STRING];
+        b[0..2].copy_from_slice(&len.to_le_bytes());
+        b[8..16].copy_from_slice(&(0x1000u64 + UNICODE_STRING as u64).to_le_bytes());
+        b.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        b
+    };
+    assert_eq!(decode_command_line(&reply(8, "a.exe"), 0x1000).as_deref(), Some("a.ex"));
+    assert_eq!(decode_command_line(&reply(0, ""), 0x1000), None);
+    assert_eq!(decode_command_line(&reply(12, "a.exe"), 0x1000), None);
+    assert_eq!(decode_command_line(&reply(3, "ab"), 0x1000).as_deref(), Some("a"));
+    assert_eq!(decode_command_line(&reply(1, "ab"), 0x1000), None, "no whole character");
+}
+
+#[test]
+fn architecture_captured() {
+    let file = load("process_architecture.bin");
+    let b = read(&file).2;
+    // This test's own process on a 64-bit x86 machine: not emulated, the machine's architecture.
+    assert_eq!((u16_at(b, 0), u16_at(b, 2)), (Some(MACHINE_UNKNOWN), Some(MACHINE_AMD64)));
+    assert_eq!(decode_architecture(b), "x64");
+}
+
+/// `IsWow64Process2` answers hand-written from its documentation: a 32-bit process under WOW64
+/// on x64 and on ARM64, a native ARM64 process, a machine TMOP does not name, a reply cut short.
+#[test]
+fn architecture_hand_written() {
+    let m = |process: u16, native: u16| [process.to_le_bytes(), native.to_le_bytes()].concat();
+    assert_eq!(decode_architecture(&m(MACHINE_I386, MACHINE_AMD64)), "x86");
+    assert_eq!(decode_architecture(&m(MACHINE_ARMNT, MACHINE_ARM64)), "ARM");
+    assert_eq!(decode_architecture(&m(MACHINE_UNKNOWN, MACHINE_ARM64)), "ARM64");
+    assert_eq!(decode_architecture(&m(MACHINE_UNKNOWN, 0x5064)), "");
+    assert_eq!(decode_architecture(&m(MACHINE_I386, MACHINE_AMD64)[..3]), "");
+}
+
+#[test]
+fn process_times_captured() {
+    let file = load("process_times.bin");
+    let b = read(&file).2;
+    assert_eq!(decode_creation_time(b), Some(NEUTRAL_FILETIME as i64));
+    assert_eq!(decode_creation_time(&b[..PROCESS_TIMES - 1]), None);
+    let mut far = b.to_vec();
+    far[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(decode_creation_time(&far), None, "not a time the list's signed field holds");
+}

@@ -327,12 +327,12 @@ proptest! {
             let (b, n) = (c(prev[&d.0]), now.iter().find(|n| n.0 == d.0).expect("read now").1);
             prop_assert!(n.idle >= b.idle, "rule 3: an idle counter that went back measures nothing, not 100 %");
             prop_assert!((0.0..=100.0).contains(&d.2), "rule 11: {}", d.2);
-            prop_assert!(d.3.is_finite() && d.3 >= 0.0 && d.4.is_finite() && d.4 >= 0.0, "rule 1");
+            prop_assert!([d.3, d.4].iter().all(|r| r.is_some_and(|r| r.is_finite() && r >= 0.0)), "rule 1: a rate for every disk read both times");
         }
         if let Some((active, read, write)) = group_disks(&each) {
             let (lo, hi) = each.iter().fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d.2), hi.max(d.2)));
             prop_assert!(active >= lo - 1e-3 && active <= hi + 1e-3, "rule 11: {active} outside {lo}..{hi}");
-            prop_assert!(close(read, each.iter().map(|d| d.3).sum(), 1e-12) && close(write, each.iter().map(|d| d.4).sum(), 1e-12), "rule 6");
+            prop_assert!(close(read, each.iter().filter_map(|d| d.3).sum(), 1e-12) && close(write, each.iter().filter_map(|d| d.4).sum(), 1e-12), "rule 6");
         } else {
             prop_assert!(each.is_empty());
         }

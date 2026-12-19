@@ -54,3 +54,27 @@ proptest! {
         prop_assert!(decode_processes(short, base).count() <= MAX_RECORDS);
     }
 }
+
+proptest! {
+    #![proptest_config(crate::metrics::props::config(256))]
+
+    /// One process's details from any bytes (rule 53): a command line only when its text lies
+    /// wholly inside the buffer, never an empty one; an architecture TMOP names or none; a
+    /// creation time only from a whole reply and never negative.
+    #[test]
+    fn process_details_of_any_bytes(mut buf in proptest::collection::vec(any::<u8>(), 0..300), len in any::<u16>(), at in 0usize..400, base in any::<usize>()) {
+        let _ = decode_command_line(&buf, base);
+        if buf.len() >= UNICODE_STRING {
+            buf[0..2].copy_from_slice(&len.to_le_bytes());
+            buf[8..16].copy_from_slice(&(base.wrapping_add(at) as u64).to_le_bytes());
+            let line = decode_command_line(&buf, base);
+            let inside = (base as u64).checked_add(at as u64).is_some_and(|p| p as usize == base.wrapping_add(at)) && at + len as usize <= buf.len();
+            prop_assert_eq!(line.is_some(), inside && len >= 2, "len {} at {} of {}", len, at, buf.len());
+            prop_assert!(line.is_none_or(|l| !l.is_empty()));
+        }
+        prop_assert!(["", "x64", "x86", "ARM64", "ARM"].contains(&decode_architecture(&buf)));
+        let created = decode_creation_time(&buf);
+        prop_assert!(created.is_none_or(|t| t >= 0));
+        prop_assert!(created.is_none() || buf.len() >= PROCESS_TIMES);
+    }
+}

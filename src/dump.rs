@@ -452,6 +452,18 @@ Network  rx 500 B/s  tx 250 B/s  link 1000000000 b/s
         assert_eq!(lines_of(&text(&s, Os::Windows, &sources(Some(FAULTS), "Handles")), &["Disk ", "  Disk ", "Network "]), want);
     }
 
+    /// A Windows disk PDH lists without a write rate (#244, rule 55): its write rate is n/a, never
+    /// 0; its active time and read rate stay.
+    #[test]
+    fn the_report_with_a_disk_without_a_rate() {
+        let mut s = full();
+        let mut d = crate::metrics::common::windows_drive(&(0, "C:".into(), 12.5, Some(4096.0), None), "SSD", "");
+        d.space = Some((100, 400));
+        s.disk.drives = vec![d];
+        let want = "  Disk 0 (C:)  [SSD]   12.5%  read 4096 B/s  write n/a  100 / 400 bytes  temp n/a\n";
+        assert_eq!(lines_of(&text(&s, Os::Windows, &sources(Some(FAULTS), "Handles")), &["  Disk "]), want);
+    }
+
     /// Network counters that could not be read, and a link speed not reported (rules 39 and 40).
     #[test]
     fn the_report_with_the_network_unreadable() {

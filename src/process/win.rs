@@ -214,15 +214,25 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<OwnedH
 const ENDED: &str = "That process has already ended.";
 
 /// The creation time of the process behind `h`, in the units of `ProcessRow::create_time`
-/// (100 ns ticks since 1601, as `NtQuerySystemInformation` reports it). Needs
-/// `PROCESS_QUERY_LIMITED_INFORMATION`.
-fn creation_time(h: &OwnedHandle) -> windows::core::Result<i64> {
+/// (100 ns ticks since 1601, as `NtQuerySystemInformation` reports it); `None` when the reply is
+/// not a time (`windecode::decode_creation_time`). Needs `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn creation_time(h: &OwnedHandle) -> windows::core::Result<Option<i64>> {
+    Ok(super::windecode::decode_creation_time(&process_times(h)?))
+}
+
+/// `GetProcessTimes`' reply as bytes: creation, exit, kernel and user time (FILETIMEs).
+fn process_times(h: &OwnedHandle) -> windows::core::Result<[u8; super::windecode::PROCESS_TIMES]> {
     use windows::Win32::Foundation::FILETIME;
     let zero = FILETIME::default();
     let (mut created, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
     // SAFETY: `h` is an open process handle with query access and all four out pointers are valid.
     unsafe { GetProcessTimes(h.0, &mut created, &mut exit, &mut kernel, &mut user)? };
-    Ok(((created.dwHighDateTime as i64) << 32) | created.dwLowDateTime as i64)
+    let mut out = [0u8; super::windecode::PROCESS_TIMES];
+    for (i, t) in [created, exit, kernel, user].iter().enumerate() {
+        out[i * 8..i * 8 + 4].copy_from_slice(&t.dwLowDateTime.to_le_bytes());
+        out[i * 8 + 4..i * 8 + 8].copy_from_slice(&t.dwHighDateTime.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Opens `pid` with `access` and checks, on that same handle, that it is still the process the row
@@ -239,7 +249,7 @@ fn open_same(pid: u32, start: i64, access: PROCESS_ACCESS_RIGHTS) -> Result<Owne
             sys::err(e)
         }
     })?;
-    if start != 0 && creation_time(&h).map_err(sys::err)? != start {
+    if start != 0 && creation_time(&h).map_err(sys::err)? != Some(start) {
         return Err(ENDED.into());
     }
     Ok(h)
@@ -265,8 +275,15 @@ extern "system" {
     fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> NTSTATUS;
 }
 
-/// ProcessCommandLineInformation (60): a UNICODE_STRING followed by its buffer.
+/// ProcessCommandLineInformation (60): a UNICODE_STRING followed by its buffer, decoded by
+/// `windecode::decode_command_line`.
 fn command_line(h: &OwnedHandle) -> Option<String> {
+    let (buf, base) = command_line_reply(h)?;
+    super::windecode::decode_command_line(&buf, base)
+}
+
+/// The bytes of the ProcessCommandLineInformation reply and the address the system filled them at.
+fn command_line_reply(h: &OwnedHandle) -> Option<(Vec<u8>, usize)> {
     let mut buf = vec![0u64; 4096];
     let mut ret = 0u32;
     // SAFETY: the buffer is 32 KiB; the API writes at most len bytes.
@@ -274,35 +291,28 @@ fn command_line(h: &OwnedHandle) -> Option<String> {
     if st.0 < 0 {
         return None;
     }
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 8) };
-    let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
-    let ptr = usize::from_ne_bytes(bytes[8..16].try_into().ok()?);
-    let base = bytes.as_ptr() as usize;
-    if len == 0 || ptr < base || ptr + len > base + bytes.len() {
-        return None;
-    }
-    let off = ptr - base;
-    let u: Vec<u16> = bytes[off..off + len].as_chunks::<2>().0.iter().map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
-    Some(String::from_utf16_lossy(&u))
+    let base = buf.as_ptr() as usize;
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    Some((bytes, base))
 }
 
+/// `IsWow64Process2`'s two answers (the process's machine, the native one), decoded by
+/// `windecode::decode_architecture`.
 fn architecture(h: &OwnedHandle) -> &'static str {
+    machines(h).map_or("", |b| super::windecode::decode_architecture(&b))
+}
+
+/// `IsWow64Process2`'s reply as 4 bytes: the process's machine, then the native one.
+fn machines(h: &OwnedHandle) -> Option<[u8; 4]> {
     use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE;
     use windows::Win32::System::Threading::IsWow64Process2;
     let mut process = IMAGE_FILE_MACHINE(0);
     let mut native = IMAGE_FILE_MACHINE(0);
     // SAFETY: plain output parameters.
-    if unsafe { IsWow64Process2(h.0, &mut process, Some(&mut native)) }.is_err() {
-        return "";
-    }
-    let m = if process.0 == 0 { native.0 } else { process.0 };
-    match m {
-        0x8664 => "x64",
-        0x014c => "x86",
-        0xAA64 => "ARM64",
-        0x01c4 => "ARM",
-        _ => "",
-    }
+    unsafe { IsWow64Process2(h.0, &mut process, Some(&mut native)) }.ok()?;
+    let [a, b] = process.0.to_le_bytes();
+    let [c, d] = native.0.to_le_bytes();
+    Some([a, b, c, d])
 }
 
 fn image_path(h: &OwnedHandle) -> Option<String> {
@@ -565,7 +575,7 @@ pub(super) mod tests {
     fn child() -> (Child, i64) {
         let c = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
         let h = open(c.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
-        let start = creation_time(&h).unwrap();
+        let start = creation_time(&h).unwrap().unwrap();
         (c, start)
     }
 
@@ -594,7 +604,7 @@ pub(super) mod tests {
             panic!("the child printed nothing within 30 s");
         }
         let h = open(c.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
-        let start = creation_time(&h).unwrap();
+        let start = creation_time(&h).unwrap().unwrap();
         (c, start)
     }
 
@@ -711,7 +721,7 @@ pub(super) mod tests {
         use std::os::windows::process::CommandExt;
         const CREATE_SUSPENDED: u32 = 0x4;
         let mut c = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).creation_flags(CREATE_SUSPENDED).spawn().unwrap();
-        let start = creation_time(&open(c.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap()).unwrap();
+        let start = creation_time(&open(c.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap()).unwrap().unwrap();
         let dir = std::env::temp_dir().join(format!("tmop-starting-dump-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let t = Instant::now();
@@ -741,6 +751,34 @@ pub(super) mod tests {
         let decoded: Vec<_> = super::super::windecode::decode_processes(&buf, buf.as_ptr() as usize).collect();
         assert!(decoded.len() > 20, "{} processes", decoded.len());
         assert_eq!(decoded, typed);
+    }
+
+    /// Writes the replies of the per-process queries for this test's own process as fixtures
+    /// (#244): the command line, `IsWow64Process2` and `GetProcessTimes`. Not run by `cargo
+    /// test`; to capture again (Windows, not elevated):
+    ///
+    /// ```sh
+    /// TMOP_CAPTURE_FIXTURES=tests/fixtures/windows cargo test --lib -- --ignored --exact process::win::tests::capture_process_details_fixtures
+    /// ```
+    ///
+    /// The command line's text is replaced by a neutral one and its pointer rebased, the creation
+    /// time set to the neutral date (`windecode::fixture::scrub_*`). Read every file before
+    /// committing it.
+    #[test]
+    #[ignore = "writes fixture files; run by hand to capture them again"]
+    fn capture_process_details_fixtures() {
+        use crate::metrics::windecode::fixture::{scrub_command_line, scrub_process_times, write, NEUTRAL_BASE};
+        let dir = std::path::PathBuf::from(std::env::var("TMOP_CAPTURE_FIXTURES").expect("TMOP_CAPTURE_FIXTURES names the output folder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = open(std::process::id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        let (buf, base) = command_line_reply(&h).unwrap();
+        let line = scrub_command_line(&buf, base);
+        std::fs::write(dir.join("process_command_line.bin"), write(NEUTRAL_BASE, 0, &line)).unwrap();
+        std::fs::write(dir.join("process_architecture.bin"), write(0, 0, &machines(&h).unwrap())).unwrap();
+        let mut times = process_times(&h).unwrap();
+        scrub_process_times(&mut times);
+        std::fs::write(dir.join("process_times.bin"), write(0, 0, &times)).unwrap();
+        println!("{:?} {:?}", super::super::windecode::decode_command_line(&line, NEUTRAL_BASE), super::super::windecode::decode_architecture(&machines(&h).unwrap()));
     }
 
     /// Writes a trimmed process list of this machine as a fixture (#244). Not run by `cargo test`;

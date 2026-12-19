@@ -16,6 +16,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod parse;
+pub mod windecode;
 
 #[cfg(windows)]
 mod win;
@@ -162,8 +163,7 @@ pub fn read() -> Result<PowerInfo, String> {
     use windows::core::GUID;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::System::Power::{
-        CallNtPowerInformation, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName,
-        SystemBatteryState, ACCESS_SCHEME, SYSTEM_BATTERY_STATE, SYSTEM_POWER_STATUS,
+        PowerEnumerate, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName, ACCESS_SCHEME,
     };
 
     const SUB_PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
@@ -240,32 +240,44 @@ pub fn read() -> Result<PowerInfo, String> {
         info.schemes.push((guid_text(&g), friendly(&g), Some(g) == active));
     }
     // AC line and battery.
-    let mut st = SYSTEM_POWER_STATUS::default();
-    // SAFETY: writes the struct.
-    if unsafe { GetSystemPowerStatus(&mut st) }.is_ok() {
-        info.ac_online = match st.ACLineStatus {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        };
-        let status = parse::WinStatus { battery_flag: st.BatteryFlag, life_percent: st.BatteryLifePercent, life_time: st.BatteryLifeTime };
-        let state = (status.battery_flag != 128 && status.battery_flag != 255)
-            .then(|| {
-                let mut bs = SYSTEM_BATTERY_STATE::default();
-                // SAFETY: output buffer is a SYSTEM_BATTERY_STATE.
-                let ok = unsafe {
-                    CallNtPowerInformation(SystemBatteryState, None, 0, Some(&mut bs as *mut _ as *mut _), std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32)
-                }
-                .is_ok();
-                ok.then_some(parse::WinState { charging: bs.Charging != 0, max_capacity: bs.MaxCapacity, remaining_capacity: bs.RemainingCapacity, rate: bs.Rate })
-            })
-            .flatten();
+    if let Some((ac, status)) = power_status_bytes().and_then(|b| windecode::decode_power_status(&b)) {
+        info.ac_online = ac;
+        let state = (status.battery_flag != 128 && status.battery_flag != 255).then(battery_state_bytes).flatten().and_then(|b| windecode::decode_battery_state(&b));
         info.battery = parse::windows_battery(status, state).map(|mut b| {
             parse::apply_cells(&mut b, &win::health());
             b
         });
     }
     Ok(info)
+}
+
+/// `GetSystemPowerStatus`' reply as bytes (`SYSTEM_POWER_STATUS`), for `windecode`.
+#[cfg(windows)]
+pub(crate) fn power_status_bytes() -> Option<[u8; windecode::SYSTEM_POWER_STATUS]> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st = SYSTEM_POWER_STATUS::default();
+    // SAFETY: writes the struct.
+    unsafe { GetSystemPowerStatus(&mut st) }.ok()?;
+    let mut b = [st.ACLineStatus, st.BatteryFlag, st.BatteryLifePercent, st.SystemStatusFlag, 0, 0, 0, 0, 0, 0, 0, 0];
+    b[4..8].copy_from_slice(&st.BatteryLifeTime.to_le_bytes());
+    b[8..12].copy_from_slice(&st.BatteryFullLifeTime.to_le_bytes());
+    Some(b)
+}
+
+/// `CallNtPowerInformation(SystemBatteryState)`'s reply as bytes (`SYSTEM_BATTERY_STATE`), for
+/// `windecode`.
+#[cfg(windows)]
+pub(crate) fn battery_state_bytes() -> Option<[u8; windecode::SYSTEM_BATTERY_STATE]> {
+    use windows::Win32::System::Power::{CallNtPowerInformation, SystemBatteryState};
+    // u64 storage keeps the buffer aligned for the structure's u32 fields, as the other callers do.
+    let mut buf = [0u64; windecode::SYSTEM_BATTERY_STATE / 8];
+    // SAFETY: the output buffer is SYSTEM_BATTERY_STATE's size; the structure has no pointers.
+    unsafe { CallNtPowerInformation(SystemBatteryState, None, 0, Some(buf.as_mut_ptr().cast()), windecode::SYSTEM_BATTERY_STATE as u32) }.ok().ok()?;
+    let mut b = [0u8; windecode::SYSTEM_BATTERY_STATE];
+    for (chunk, w) in b.as_chunks_mut::<8>().0.iter_mut().zip(buf) {
+        chunk.copy_from_slice(&w.to_ne_bytes());
+    }
+    Some(b)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

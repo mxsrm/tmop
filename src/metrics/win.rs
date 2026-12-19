@@ -107,8 +107,7 @@ fn query_performance_information() -> Option<(Vec<u8>, usize)> {
 /// bytes, no PDH query, no elevation.
 fn page_reads() -> (Option<u64>, Option<u64>) {
     let Some((buf, len)) = query_performance_information() else { return (None, None) };
-    let at = |offset| super::faults::perf_info_u32(&buf, len, offset).map(u64::from);
-    (at(super::faults::PERF_PAGE_READ_IO_COUNT), at(super::faults::PERF_PAGE_READ_COUNT))
+    windecode::decode_page_reads(&buf, len)
 }
 
 /// A PDH query with named counters.
@@ -503,7 +502,7 @@ fn volume_space(volume: &str) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
     // SAFETY: a NUL-terminated root path; the outputs are plain integers.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
-    (total > 0).then(|| (total.saturating_sub(free), total))
+    windecode::decode_volume_space(&[free.to_le_bytes(), total.to_le_bytes()].concat())
 }
 
 /// Used and total bytes, when they can be asked.
@@ -586,9 +585,16 @@ struct HwinfoCache {
     running: bool,
 }
 
+/// The base clock the registry gives (`~MHz` of the first processor), decoded by
+/// `windecode::reg_mhz`.
 fn registry_base_mhz() -> Option<u32> {
+    windecode::reg_mhz(&registry_cpu_mhz()?)
+}
+
+/// The raw `~MHz` value of the first processor.
+fn registry_cpu_mhz() -> Option<windecode::RegRaw> {
     use crate::pro::winutil::{Key, View};
-    Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", View::Default)?.u32("~MHz")
+    Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", View::Default)?.raw_value("~MHz")
 }
 
 impl Default for Collector {
@@ -846,8 +852,7 @@ impl Collector {
     fn cpu(&mut self, snap: &mut Snapshot) {
         snap.cpu.logical_count = self.logical;
         let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
-        if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok() {
-            let cur = Ticks { idle: ft(idle), kernel: ft(kernel), user: ft(user) };
+        if let Some(cur) = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok().and_then(|_| windecode::decode_system_times(&[ft(idle), ft(kernel), ft(user)].map(u64::to_le_bytes).concat())) {
             // No share (the first sample, a counter that went back): no reading, not 0 % (#243).
             let share = self.prev_sys.and_then(|p| tick_delta_pct(p, cur));
             snap.cpu.total_pct = share.map(|s| s.0);
@@ -1026,29 +1031,23 @@ fn has_battery() -> bool {
 }
 
 /// (driver name, physical memory size) of each display driver, from the display adapter class in
-/// the registry: `HardwareInformation.qwMemorySize`, or the 32-bit `HardwareInformation.MemorySize`
-/// of older drivers. What Task Manager shows as the dedicated memory size.
+/// the registry, decoded by `windecode::display_driver_memory`.
 fn display_driver_memory() -> Vec<(String, u64)> {
-    use crate::pro::winutil::{Key, Value, View};
+    windecode::display_driver_memory(&display_class_keys())
+}
+
+/// The display adapter class's subkeys with the values `display_driver_memory` reads, raw.
+fn display_class_keys() -> Vec<windecode::DisplayClassKey> {
+    use crate::pro::winutil::{Key, View};
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     const CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    let size = |v: Option<Value>| match v? {
-        Value::U64(n) => Some(n),
-        Value::U32(n) => Some(n as u64),
-        Value::Bytes(b) if b.len() >= 8 => Some(u64::from_le_bytes(b[..8].try_into().ok()?)),
-        Value::Bytes(b) if b.len() >= 4 => Some(u32::from_le_bytes(b[..4].try_into().ok()?) as u64),
-        _ => None,
-    };
     let Some(class) = Key::open(HKEY_LOCAL_MACHINE, CLASS, View::Default) else { return Vec::new() };
     class
         .subkeys()
-        .iter()
-        .filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit()))
-        .filter_map(|k| class.subkey(k))
-        .filter_map(|k| {
-            let name = k.string("DriverDesc")?;
-            let bytes = size(k.value("HardwareInformation.qwMemorySize")).or_else(|| size(k.value("HardwareInformation.MemorySize")))?;
-            Some((name, bytes))
+        .into_iter()
+        .filter_map(|name| {
+            let k = class.subkey(&name)?;
+            Some(windecode::DisplayClassKey { driver_desc: k.raw_value("DriverDesc"), qw_memory_size: k.raw_value("HardwareInformation.qwMemorySize"), memory_size: k.raw_value("HardwareInformation.MemorySize"), subkey: name })
         })
         .collect()
 }
@@ -1241,6 +1240,58 @@ mod tests {
         unsafe { GlobalMemoryStatusEx(&mut typed) }.unwrap();
         assert_eq!((m.total, m.commit_limit), (typed.ullTotalPhys, typed.ullTotalPageFile));
         assert!(m.cached.is_some_and(|c| c > 0 && c < m.total));
+    }
+
+    /// Writes the fixtures of the second part of #244: `GetSystemTimes`, the
+    /// `SystemPerformanceInformation` reply the hard faults are read from, `GetDiskFreeSpaceExW`
+    /// for C: and the registry values of the base clock and the display drivers. Not run by `cargo
+    /// test`; to capture again (Windows, not elevated):
+    ///
+    /// ```sh
+    /// TMOP_CAPTURE_FIXTURES=tests/fixtures/windows cargo test --lib -- --ignored --exact metrics::imp::tests::capture_system_fixtures
+    /// ```
+    ///
+    /// The registry values are scrubbed (`windecode::fixture::scrub_registry`: display drivers
+    /// that are not part of Windows renamed, the base clock made neutral). Read every file
+    /// before committing it.
+    #[test]
+    #[ignore = "writes fixture files; run by hand to capture them again"]
+    fn capture_system_fixtures() {
+        use windecode::fixture::{encode_registry, scrub_registry, RegRecord};
+        let dir = std::path::PathBuf::from(std::env::var("TMOP_CAPTURE_FIXTURES").expect("TMOP_CAPTURE_FIXTURES names the output folder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, count: usize, bytes: &[u8]| {
+            std::fs::write(dir.join(name), windecode::fixture::write(0, count, bytes)).unwrap();
+            println!("{name}: {} bytes, count {count}", bytes.len());
+        };
+        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.unwrap();
+        save("system_times.bin", 0, &[ft(idle), ft(kernel), ft(user)].map(u64::to_le_bytes).concat());
+        let (buf, filled) = query_performance_information().unwrap();
+        save("system_performance_information.bin", filled, &buf[..filled]);
+        {
+            use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+            let root = wide(r"C:\");
+            let (mut free, mut total) = (0u64, 0u64);
+            unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), Some(&mut total), None) }.unwrap();
+            let mut space = [free.to_le_bytes(), total.to_le_bytes()].concat();
+            windecode::fixture::scrub_volume_space(&mut space);
+            save("volume_space.bin", 0, &space);
+        }
+        let mut mhz: Vec<RegRecord> = registry_cpu_mhz().into_iter().map(|(ty, data)| (String::new(), "~MHz".to_string(), ty, data)).collect();
+        scrub_registry(&mut mhz);
+        save("registry_cpu_mhz.bin", mhz.len(), &encode_registry(&mhz));
+        let mut class: Vec<RegRecord> = Vec::new();
+        for k in display_class_keys() {
+            for (name, v) in [("DriverDesc", k.driver_desc), ("HardwareInformation.qwMemorySize", k.qw_memory_size), ("HardwareInformation.MemorySize", k.memory_size)] {
+                if let Some((ty, data)) = v {
+                    class.push((k.subkey.clone(), name.to_string(), ty, data));
+                }
+            }
+        }
+        scrub_registry(&mut class);
+        save("registry_display_class.bin", class.len(), &encode_registry(&class));
+        println!("{:?}", windecode::display_driver_memory(&windecode::fixture::display_class(&class)));
     }
 
     /// Writes this machine's raw buffers as fixtures (#244). Not run by `cargo test`; to capture

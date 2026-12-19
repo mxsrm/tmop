@@ -164,6 +164,17 @@
 //!     without a reading (also a read that failed later), like every other figure; physical
 //!     memory is 0 only when it was not read. Checked in [`crate::metrics`] (the placeholder's
 //!     readings), [`crate::ui`] (health, summary) and by renders of every page at sample 0.
+//!
+//! (Rules 52-54 are in `ui/health`, `metrics/windecode.rs` and `metrics/mod.rs`, rule 56 in
+//! `pro/sysfmt.rs`; 57 and later are not taken yet.)
+//! 55. A Windows disk that PDH lists without a read or write rate (no value, or one that is not
+//!     a rate: negative, NaN, infinite) has no reading for that rate, never 0: "—" on its card,
+//!     `n/a` in `--dump`, a gap in its graph; its active time stays a reading. A grouped figure
+//!     added up from such disks has no rate either (a sum without one disk would be too low). A
+//!     disk read that moved nothing is 0. Checked in [`crate::metrics::common`] (`pdh_disks`,
+//!     `group_disks`, `windows_drive`), `windecode::props` and [`crate::dump`]. The Flight
+//!     Recorder and its CSV hold the grouped figures only, which on Windows come from PDH's
+//!     `_Total` (no reading unless all three are there, rule 53).
 
 /// The text for no reading.
 pub const NONE_TEXT: &str = "\u{2014}";
