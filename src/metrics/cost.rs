@@ -104,13 +104,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn thread_cpu_grows_with_work() {
+        // Works until the thread's CPU time moves on, not for a set time: on a loaded machine
+        // 60 ms of wall time can pass with less than one of Windows' accounting ticks (about
+        // 15.6 ms) of CPU for this thread. The limit only catches a reading that never grows.
         let a = thread_cpu().expect("GetThreadTimes");
         let mut x = 0u64;
         let t = Instant::now();
-        while t.elapsed() < Duration::from_millis(60) {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        loop {
+            for _ in 0..100_000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            std::hint::black_box(x);
+            if thread_cpu().expect("GetThreadTimes") > a {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "busy for a minute, and the thread's CPU time is still {a:?}");
         }
-        std::hint::black_box(x);
-        assert!(thread_cpu().expect("GetThreadTimes") > a);
     }
 }
