@@ -561,15 +561,20 @@ mod tests {
         DiskDrive { id: id.into(), read_bps: Some(if busy { 1.0 } else { 0.0 }), ..Default::default() }
     }
 
-    /// Fills until the worker has answered (or a second passed).
+    /// Fills until the worker has answered what it was asked, then once more to take its answer.
+    /// Waits for the answer, not a set time; the limit is far above what a loaded machine needs
+    /// and only catches a worker that never answers (it used to give up after a second and let
+    /// the test check a fill that had not been answered yet).
     fn settle(p: &mut Poll, drives: &mut [DiskDrive]) {
-        for _ in 0..100 {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
             p.fill(drives);
             if !p.busy.load(Ordering::Acquire) {
                 p.fill(drives);
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            assert!(Instant::now() < until, "the drive-temperature worker did not answer");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
