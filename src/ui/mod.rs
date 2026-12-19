@@ -598,9 +598,6 @@ pub struct App {
     pub font_list: settings_page::FontList,
     last_seq: u64,
     last_sample_at: Instant,
-    /// When the sample last taken was taken, on the rates' clock (`Snapshot::rate_secs`): App
-    /// history counts each sample as long as it really was since the one before (#201).
-    last_sample_t: Option<f64>,
     /// The interval the sampler was last given (slower while hidden in the tray; see
     /// [`App::set_sample_interval`]); App history counts a sample without a time as that long.
     sample_interval: Option<Duration>,
@@ -746,7 +743,6 @@ impl App {
             font_list: settings_page::FontList::default(),
             last_seq: 0,
             last_sample_at: Instant::now(),
-            last_sample_t: None,
             sample_interval: None,
             battery,
             last_frame_at: Instant::now(),
@@ -1462,9 +1458,9 @@ impl App {
                 self.pro.ring_stamps.take(hist, snap.seq, self.recorder.ring_capacity);
             }
             let interval = self.sample_interval.or_else(|| self.interval()).map(|d| d.as_secs_f64()).unwrap_or(1.0);
-            let dt = rate_span(snap.rate_secs, self.last_sample_t, interval);
-            self.last_sample_t = Some(snap.rate_secs);
-            self.pro.inv.history.update(rows, dt);
+            // Rate times the span the rate was measured over (#284): not the interval, and not
+            // the time since the last sample this frame saw.
+            self.pro.inv.history.update(rows, snap.rate_span);
             self.pro.inv.history.update_users(rows, interval, hist, snap.seq);
             self.perf.note_temperature(snap.thermal.max_c());
         }
@@ -1678,35 +1674,9 @@ pub(crate) fn to_fahrenheit(c: f32) -> f32 {
     c * 9.0 / 5.0 + 32.0
 }
 
-/// How long App history counts a sample taken at `now` (`Snapshot::rate_secs`) after one taken
-/// at `before`: the time between them on the clock the per-process rates are timed by, so a
-/// rate times it is what moved. Not the history's sample times: they count a sleep, which on
-/// Linux and macOS the rates do not (#250). Without a previous sample, `interval`.
-fn rate_span(now: f64, before: Option<f64>, interval: f64) -> f64 {
-    match before {
-        Some(b) if now > b => now - b,
-        _ => interval,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #250: a process writing 10 MB/s over the awake second around an eight-hour sleep (on
-    /// Linux and macOS the rates' clock stops while asleep) is 10 MB in App history, not 288 GB.
-    #[test]
-    fn app_history_counts_a_sample_by_the_rates_clock_not_the_sleep() {
-        let one = 1.0;
-        assert_eq!(rate_span(5.0, None, one), one, "the first sample");
-        assert_eq!(rate_span(6.0, Some(5.0), one), 1.0);
-        assert_eq!(rate_span(6.5, Some(5.0), 0.5), 1.5, "a sample the UI did not see counts too");
-        assert_eq!(rate_span(5.0, Some(5.0), one), one, "no time on the clock: the interval");
-        // Sampled every second; the history's times put 8 h between these two samples, the
-        // rates' clock 1 s.
-        let bytes = 10e6 * rate_span(11.0, Some(10.0), one);
-        assert_eq!(bytes, 10e6);
-    }
 
     #[test]
     fn drive_temperatures_are_asked_only_where_shown() {

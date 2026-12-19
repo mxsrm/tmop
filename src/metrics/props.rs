@@ -72,6 +72,14 @@
 //!     timed by `Instant` (on Linux and macOS the time awake, on Windows the whole time: either
 //!     way no spike); the CPU package power, whose counter may run on through a sleep, is timed
 //!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
+//! 54. A per-process rate turned back into an amount (App history's disk and network I/O) is
+//!     counted over the span the rate was measured over, `Snapshot::rate_span`: the time since
+//!     the sampler's previous sample, 0 for the first (which has no rates). Never the configured
+//!     interval and never the time since the last sample the UI happened to see, so the first
+//!     samples after a start (second sample 250 ms after the first, or one interval when
+//!     shorter, rule 52), a sample the UI missed and a gap after a sleep add no more than what
+//!     was measured. CPU time is a counter difference, not a rate times a span, and the CPU
+//!     package power goes the other way (energy to watts, rule 14).
 //!
 //! Rules 24-32 (from stored samples to points on screen, and the text printed beside them) carry
 //! the list on in [`crate::ui::graph_map`]; rules 33-41 (a reading is measured, estimated or
@@ -91,6 +99,8 @@ use super::common::{disk_deltas, group_disks, net_delta, tick_delta_pct, DiskCou
 use super::cpu_power::{EnergyMeter, EnergyReading};
 use super::faults::{CounterRate, MIN_RATE_SECS};
 use super::{is_gap, Clock, History, SampleStamps, Series, Snapshot, Stamp};
+use crate::process::ProcessRow;
+use crate::ui::inventory_pages::AppHistory;
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use std::collections::VecDeque;
@@ -943,4 +953,37 @@ fn a_clock_needs_a_sample_and_a_positive_step() {
     }
     assert!(Clock::new(&VecDeque::new(), 1.0).is_none());
     assert!(Clock::new(&times, 0.5).is_some());
+}
+
+// Rule 54 for any run of samples and any subset the UI saw: what App history adds is the rate
+// times the spans of the samples it saw, so never more than the rate times the time from the
+// first sample to the last, and exactly that when it saw all of them.
+proptest! {
+    #![proptest_config(config(64))]
+    #[test]
+    fn what_app_history_adds_is_what_the_spans_measured(
+        steps in prop::collection::vec(1u32..120_000, 1..40),
+        seen in prop::collection::vec(any::<bool>(), 40),
+        bps in 0u32..1_000_000_000,
+    ) {
+        let mut ts = vec![0.0f64];
+        for s in &steps {
+            ts.push(ts.last().unwrap() + *s as f64 / 1000.0);
+        }
+        let row = ProcessRow { pid: 7, name: "p.exe".into(), create_time: 1, cpu_time: Some(0), io_bps: Some(bps as f64), ..Default::default() };
+        let (mut all, mut some) = (AppHistory::default(), AppHistory::default());
+        for (i, t) in ts.iter().enumerate() {
+            let span = super::rate_span(*t, i.checked_sub(1).map(|j| ts[j]));
+            prop_assert!(span >= 0.0 && span.is_finite());
+            all.update(std::slice::from_ref(&row), span);
+            if seen[i] {
+                some.update(std::slice::from_ref(&row), span);
+            }
+        }
+        let moved = |h: &AppHistory| h.apps.get("p.exe").and_then(|e| e.io_bytes.value()).unwrap_or(0.0);
+        let (all, some) = (moved(&all), moved(&some));
+        let total = bps as f64 * ts.last().unwrap();
+        prop_assert!(close(all, total, 1e-9), "all seen: {all} of {total}");
+        prop_assert!(some <= total * (1.0 + 1e-9) + 1e-6, "some seen: {some} of {total}");
+    }
 }
