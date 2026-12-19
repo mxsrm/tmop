@@ -439,6 +439,31 @@ fn fixtures_hold_no_machine_data() {
         assert!(t.is_empty() || template.starts_with(&t) || t.starts_with(template) && t[template.len()..].bytes().all(|c| c == b'0'), "{t}");
     }
     assert!(text(24).bytes().all(|c| c == b'0' || c == b' '));
+    // No ASCII text in the descriptor outside its four string fields.
+    let fields: Vec<std::ops::Range<usize>> = [12, 16, 20, 24]
+        .iter()
+        .filter_map(|&f| {
+            let at = u32_at(&d, f).unwrap() as usize;
+            (at > 0).then(|| at..at + d[at..].iter().position(|c| *c == 0).unwrap_or(d.len() - at))
+        })
+        .collect();
+    let mut run = 0;
+    for (i, c) in d.iter().enumerate() {
+        run = if (b' '..=b'~').contains(c) && !fields.iter().any(|r| r.contains(&i)) { run + 1 } else { 0 };
+        assert!(run < 4, "ASCII text at byte {i} of the descriptor");
+    }
+    // The interface table: GUIDs zeroed, hardware addresses 02:00:00:00:00:0N.
+    let t = bytes_of("if_table.bin");
+    for (i, r) in t[IF_TABLE_FIRST..].as_chunks::<IF_ROW>().0.iter().enumerate() {
+        assert!(r[12..28].iter().chain(&r[1168..1184]).all(|b| *b == 0), "a GUID in row {i}");
+        let len = u32_at(r, 1056).unwrap() as usize;
+        let mut want = [0u8; 32];
+        if len > 0 {
+            assert_eq!(len, 6, "row {i}");
+            want[..6].copy_from_slice(&[2, 0, 0, 0, 0, i as u8 + 1]);
+        }
+        assert_eq!((&r[1060..1092], &r[1092..1124]), (&want[..], &want[..]), "the hardware addresses of row {i}");
+    }
     // Every UTF-16 text of four or more printable characters in every file.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows");
     let known = |s: &str| {
