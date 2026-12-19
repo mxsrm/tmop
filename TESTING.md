@@ -63,6 +63,39 @@ cargo test --locked metrics::      # a single module
 Code under `#[cfg(windows)]`, `#[cfg(target_os = "linux")]` or `#[cfg(target_os = "macos")]` only
 compiles, and so only runs, on that OS.
 
+## No wall-clock timing, no shared state
+
+A test in the gating run must pass on a busy machine, beside the other tests (cargo runs them on
+threads of one process) and beside other test runs. So it does not depend on how fast the
+wall clock moves or on state another test can change:
+
+- **Timing decisions are pure functions.** When something is due (a sample, a battery reading)
+  is decided by a function of the elapsed time and the flags, tested with made-up durations
+  (`next_sample` in `src/metrics/mod.rs`, `next_step` in `src/lowpower.rs`). The thread around
+  it is tested only for what the function cannot show.
+- **Wait for the event, not for a while.** A test of a real thread waits for what the thread
+  reports (a channel message, the end of the thread, a counter) instead of sleeping a set time
+  and then checking. The limit on such a wait is generous (tens of seconds) and fails only when
+  the thing never happens. A short sleep is fine only before checking that something did *not*
+  happen, since a slow machine cannot make that check fail.
+- **No upper bound on wall time for work.** Do work until its effect shows (for example until
+  the thread's CPU time grows), not for a set number of milliseconds.
+- **Own folders and names.** Each test uses a scratch folder, file or pipe name of its own (with
+  the process id, and a counter or tag), never a fixed path or the user's settings.
+- **No process-global state.** Environment variables and global statics are shared by every test
+  in the process: a test does not set an environment variable another test reads, and passes
+  paths or values as arguments instead. Where a global flag must be set, only to the value every
+  test wants.
+
+To find tests that break this, run the library test binary several times at once, with many
+threads, and look for failures (from Git Bash):
+
+```sh
+cargo test --locked --lib --no-run   # prints the path of the test binary
+for c in 1 2 3 4 5 6; do target/debug/deps/tmop-<hash> -q --test-threads 64 > run$c.log 2>&1 & done; wait
+grep -l panicked run*.log
+```
+
 ## Property tests
 
 `src/metrics/props.rs` states the rules of the time and rate core in plain English at its top
