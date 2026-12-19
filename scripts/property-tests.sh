@@ -6,7 +6,7 @@
 #
 # Which tests: every test whose path contains `props::` (the modules `metrics::props`,
 # `metrics::reading::props`, `metrics::windecode::props`, `process::windecode::props`,
-# `docker::props`, `ui::graph_map::props`, `ui::processes::props`) plus the property tests that live in the
+# `docker::props`, `ui::graph_map::props`, `ui::health::props`, `ui::processes::props`) plus the property tests that live in the
 # `tests` module of their file (listed in EXTRA below). A new property test goes in a module named
 # `props`; the check below fails when a file with a `proptest!` block is not known here.
 #
