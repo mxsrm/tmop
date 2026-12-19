@@ -1588,6 +1588,35 @@ mod tests {
         assert_eq!(rate_span(5.0, None), 0.0, "no sample before: nothing, not the interval");
     }
 
+    /// A source that gives empty samples, to see what the sampler stamps on them.
+    struct Blank;
+    impl Source for Blank {
+        fn now(&mut self) -> Duration {
+            sample_time::now()
+        }
+        fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+            (Snapshot::default(), Vec::new())
+        }
+    }
+
+    /// The sampler stamps each sample with the time since the one before: 0 for the first, then
+    /// the difference of `rate_secs` (#284, rule 54).
+    #[test]
+    fn the_sampler_stamps_the_span_since_the_sample_before() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let s = Sampler::start_with(Some(Duration::from_millis(40)), 8, || Blank, move |snap, _| {
+            let _ = tx.lock().map(|t| t.send((snap.rate_secs, snap.rate_span)));
+        });
+        let got: Vec<(f64, f64)> = (0..4).map(|_| rx.recv_timeout(Duration::from_secs(20)).expect("a sample")).collect();
+        drop(s);
+        assert_eq!(got[0].1, 0.0, "the first sample has no rates");
+        for w in got.windows(2) {
+            assert!(w[1].1 > 0.0, "a span");
+            assert_eq!(w[1].1, w[1].0 - w[0].0, "the span is the time since the sample before");
+        }
+    }
+
     /// The refresh request the sampler starts with is taken by the first sample, not left over to
     /// cause a second one at once (#253: two samples ~12 ms apart, a rate over a span too short
     /// to measure). A request made later is taken by the next look.
