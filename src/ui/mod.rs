@@ -1684,7 +1684,7 @@ pub(crate) fn to_fahrenheit(c: f32) -> f32 {
 /// count a sleep, which on Linux and macOS the rates do not (#250). The first sample seen has no
 /// earlier one: it counts over `rate_span`, what its own rates cover (#284, rule 54), not the
 /// sampling interval.
-fn app_span(now: f64, seen: Option<f64>, rate_span: f64) -> f64 {
+pub(crate) fn app_span(now: f64, seen: Option<f64>, rate_span: f64) -> f64 {
     match seen {
         Some(b) if now > b => now - b,
         _ => rate_span,

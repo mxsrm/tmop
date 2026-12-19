@@ -247,11 +247,12 @@ soon and are measured over a span long enough; then one per interval (`next_samp
 `src/metrics/mod.rs`, tested without a clock). The property tests are in `src/ui/health/props.rs`.
 
 Rule 54 (#284), listed with the rules of the sample clock in `src/metrics/props.rs`: a per-process
-rate turned back into an amount (App history's I/O) is counted over the span the rate was
-measured over (`Snapshot::rate_span`, the time since the sampler's previous sample, 0 for the
-first), never the configured interval and never the time since the last sample the UI saw. The
-first samples after a start in each sampling mode (250 ms, 1 s, 2 s, 5 s hidden), a missed sample
-and a gap after a sleep add no more than what was measured.
+rate turned back into an amount (App history's I/O) is counted over a measured span, never the
+configured interval: the time since the last sample the window saw (`app_span`), so missed
+samples count at the newest rate (exact for a steady load, approximate otherwise); for the first
+sample seen, over what its own rates cover (`Snapshot::rate_span`, the sampler's time between
+samples, close to but not exactly each collector's own span). The first samples after a start in
+each sampling mode, a missed sample, a blocked window and a gap after a sleep are tested.
 
 `TMOP --dump` is written by a pure function of one sample (`src/dump.rs`). Its golden tests print
 a fixed sample with measured values, an estimate and values without a reading, and each GPU case

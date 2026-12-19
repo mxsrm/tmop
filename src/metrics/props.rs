@@ -72,14 +72,19 @@
 //!     timed by `Instant` (on Linux and macOS the time awake, on Windows the whole time: either
 //!     way no spike); the CPU package power, whose counter may run on through a sleep, is timed
 //!     by the sample clock, so a sleep is a span over its 60 s limit and gives no value (rule 14).
-//! 54. A per-process rate turned back into an amount (App history's disk and network I/O) is
-//!     counted over the span the rate was measured over, `Snapshot::rate_span`: the time since
-//!     the sampler's previous sample, 0 for the first (which has no rates). Never the configured
-//!     interval and never the time since the last sample the UI happened to see, so the first
-//!     samples after a start (second sample 250 ms after the first, or one interval when
-//!     shorter, rule 52), a sample the UI missed and a gap after a sleep add no more than what
-//!     was measured. CPU time is a counter difference, not a rate times a span, and the CPU
-//!     package power goes the other way (energy to watts, rule 14).
+//! 54. A per-process rate turned back into an amount (App history's I/O) is counted over a
+//!     measured span, never the configured interval. The sampler stamps each sample with
+//!     `Snapshot::rate_span`, the time since its previous sample (0 for the first, which has no
+//!     rates). App history counts a sample over the time since the last sample the window saw
+//!     (`app_span` in `src/ui/mod.rs`), so a sample the window missed or a window blocked for a
+//!     while counts at the newest rate; only the first sample the window sees, with no earlier
+//!     one, falls back to its `rate_span` (the second sample after a start covers 250 ms or one
+//!     interval, rule 52). A sleep on Linux and macOS is not counted (the clock stops, #250).
+//!     Limits: `rate_span` is the sampler's time between samples, close to but not exactly the
+//!     span each OS collector divided by (it takes its own `Instant` at enumeration), and a
+//!     missed sample is counted at the newest rate: exact for a steady load, approximate
+//!     otherwise. An exact design would be cumulative per-process byte counters, as for CPU time.
+//!     CPU time is a counter difference and CPU package power goes the other way (rule 14).
 //!
 //! Rules 24-32 (from stored samples to points on screen, and the text printed beside them) carry
 //! the list on in [`crate::ui::graph_map`]; rules 33-41 (a reading is measured, estimated or
@@ -972,12 +977,14 @@ proptest! {
         }
         let row = ProcessRow { pid: 7, name: "p.exe".into(), create_time: 1, cpu_time: Some(0), io_bps: Some(bps as f64), ..Default::default() };
         let (mut all, mut some) = (AppHistory::default(), AppHistory::default());
+        let mut last_seen: Option<f64> = None;
         for (i, t) in ts.iter().enumerate() {
             let span = super::rate_span(*t, i.checked_sub(1).map(|j| ts[j]));
             prop_assert!(span >= 0.0 && span.is_finite());
             all.update(std::slice::from_ref(&row), span);
             if seen[i] {
-                some.update(std::slice::from_ref(&row), span);
+                some.update(std::slice::from_ref(&row), crate::ui::app_span(*t, last_seen, span));
+                last_seen = Some(*t);
             }
         }
         let moved = |h: &AppHistory| h.apps.get("p.exe").and_then(|e| e.io_bytes.value()).unwrap_or(0.0);
