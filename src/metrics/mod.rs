@@ -51,6 +51,8 @@ pub mod mac_parse;
 #[cfg(test)]
 pub(crate) mod props;
 pub mod sample_time;
+/// The decoding half of the Windows readers: bytes in, values out, no system call (#244).
+pub mod windecode;
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
@@ -767,6 +769,10 @@ pub struct Snapshot {
     /// times a span of this clock is the amount moved; times a span of the history's sample
     /// times it is not, once a sleep lies between (#250). 0 outside the sampler.
     pub rate_secs: f64,
+    /// The span the per-process rates of this sample cover: the time since the sampler took the
+    /// sample before (on the clock of `rate_secs`), 0 for the first sample, which has no rates
+    /// (#284, rule 54). A rate times this is the amount that moved; nothing else is.
+    pub rate_span: f64,
 }
 
 impl Snapshot {
@@ -1336,6 +1342,17 @@ fn next_sample(interval_ms: u64, taken: u64, since_last: Option<Duration>, refre
     }
 }
 
+/// The span a sample's rates cover (`Snapshot::rate_span`): the time from the previous sample
+/// (`before`, on the clock of `now`, both `Snapshot::rate_secs`) to this one, 0 for the first
+/// sample, and 0 where the clock did not move on. Never the configured interval: a sample's
+/// span is what was measured, however soon or late it came (#284, rule 54).
+fn rate_span(now: f64, before: Option<f64>) -> f64 {
+    match before {
+        Some(b) if now > b => now - b,
+        _ => 0.0,
+    }
+}
+
 /// [`next_sample`] with the refresh request taken from `refresh` in the same step, whether or
 /// not the interval already makes a sample due. Testing "due" first and taking the request only
 /// when not (a `||`) left the start-up request pending, and a second sample came about 12 ms
@@ -1412,6 +1429,7 @@ impl Sampler {
                     let rate_epoch = Instant::now();
                     // Samples taken so far: the second one comes sooner (`next_sample`).
                     let mut count = 0u64;
+                    let mut last_secs: Option<f64> = None;
                     while !stop.load(Ordering::Relaxed) {
                         let ms = interval_ms.load(Ordering::Relaxed);
                         let wait = match take_next(&refresh_now, ms, count, last.map(|t: Instant| t.elapsed())) {
@@ -1432,6 +1450,8 @@ impl Sampler {
                             let at = sample_secs(epoch, source.now());
                             let (mut snap, mut procs) = cost::time(cost::Part::Collect, || source.collect());
                             snap.rate_secs = taken.duration_since(rate_epoch).as_secs_f64();
+                            snap.rate_span = rate_span(snap.rate_secs, last_secs);
+                            last_secs = Some(snap.rate_secs);
                             // Invariant: CPU% normalisers divide by it.
                             snap.cpu.logical_count = snap.cpu.logical_count.max(1);
                             // Printed figures are the numbers the graphs draw (#242).
@@ -1507,6 +1527,96 @@ mod tests {
         // A refresh: at once, paused or not.
         assert_eq!(next_sample(0, 9, Some(ms(5)), true), Next::Now);
         assert_eq!(next_sample(1000, 9, Some(ms(5)), true), Next::Now);
+    }
+
+    /// The sample stamps the sampler would give for `samples` samples at `interval_ms`, from
+    /// `next_sample` alone: no clock, no thread. `late_ms` is added after the third sample, as a
+    /// sleep or a stalled machine would.
+    fn stamps(interval_ms: u64, samples: usize, late_ms: u64) -> Vec<f64> {
+        let (mut t, mut out) = (0u64, vec![0.0]);
+        while out.len() < samples {
+            let since = Duration::from_millis(0);
+            let wait = match next_sample(interval_ms, out.len() as u64, Some(since), false) {
+                Next::In(d) => d.as_millis() as u64,
+                _ => 0,
+            };
+            t += wait + if out.len() == 3 { late_ms } else { 0 };
+            out.push(t as f64 / 1000.0);
+        }
+        out
+    }
+
+    /// App history gets the amount a process moved, no more (#284, rule 54): the first samples
+    /// after a start, at each sampling mode, and a sample the UI did not see.
+    #[test]
+    fn app_history_adds_what_the_rates_measured_and_nothing_made_up() {
+        use crate::process::ProcessRow;
+        use crate::ui::inventory_pages::AppHistory;
+        let row = ProcessRow { pid: 10, name: "a.exe".into(), create_time: 1, cpu_time: Some(0), io_bps: Some(1e6), ..Default::default() };
+        for iv in [250u64, 1000, 2000, 5000] {
+            let ts = stamps(iv, 6, 0);
+            let spans: Vec<f64> = ts.iter().enumerate().map(|(i, t)| rate_span(*t, i.checked_sub(1).map(|j| ts[j]))).collect();
+            assert_eq!(spans[0], 0.0, "{iv} ms: the first sample has no rates");
+            assert_eq!(spans[1], (iv.min(250)) as f64 / 1000.0, "{iv} ms: the second covers 250 ms or the interval, not the interval");
+            // The UI sees every sample.
+            let mut h = AppHistory::default();
+            for s in &spans {
+                h.update(std::slice::from_ref(&row), *s);
+            }
+            let moved = h.apps["a.exe"].io_bytes.value().unwrap();
+            assert!((moved - 1e6 * ts[5]).abs() < 1e-3, "{iv} ms: {moved} B for {} s", ts[5]);
+            // The UI starts at the second sample (hidden at start): it adds that sample's span.
+            let mut h = AppHistory::default();
+            h.update(std::slice::from_ref(&row), spans[1]);
+            let moved = h.apps["a.exe"].io_bytes.value().unwrap();
+            assert!((moved - 1e6 * spans[1]).abs() < 1e-3, "{iv} ms: the second sample alone: {moved} B");
+            assert!(moved <= 1e6 * 0.25 + 1e-3, "{iv} ms: never more than 250 ms of it");
+            // A sample the UI missed adds nothing: only the spans of the samples seen.
+            let mut h = AppHistory::default();
+            for (i, s) in spans.iter().enumerate() {
+                if i != 3 {
+                    h.update(std::slice::from_ref(&row), *s);
+                }
+            }
+            let moved = h.apps["a.exe"].io_bytes.value().unwrap();
+            assert!((moved - 1e6 * (ts[5] - spans[3])).abs() < 1e-3, "{iv} ms: a missed sample is not made up: {moved} B");
+        }
+        // A gap (a sleep, a stall) is the span the rate was measured over: a rate is an average
+        // over it, so it adds what moved and the stamps of the history are not consulted.
+        let ts = stamps(1000, 6, 30_000);
+        assert_eq!(rate_span(ts[3], Some(ts[2])), 31.0);
+        assert_eq!(rate_span(5.0, Some(5.0)), 0.0, "no time on the clock: nothing");
+        assert_eq!(rate_span(4.0, Some(5.0)), 0.0, "a clock gone back: nothing");
+        assert_eq!(rate_span(5.0, None), 0.0, "no sample before: nothing, not the interval");
+    }
+
+    /// A source that gives empty samples, to see what the sampler stamps on them.
+    struct Blank;
+    impl Source for Blank {
+        fn now(&mut self) -> Duration {
+            sample_time::now()
+        }
+        fn collect(&mut self) -> (Snapshot, Vec<ProcessRow>) {
+            (Snapshot::default(), Vec::new())
+        }
+    }
+
+    /// The sampler stamps each sample with the time since the one before: 0 for the first, then
+    /// the difference of `rate_secs` (#284, rule 54).
+    #[test]
+    fn the_sampler_stamps_the_span_since_the_sample_before() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let s = Sampler::start_with(Some(Duration::from_millis(40)), 8, || Blank, move |snap, _| {
+            let _ = tx.lock().map(|t| t.send((snap.rate_secs, snap.rate_span)));
+        });
+        let got: Vec<(f64, f64)> = (0..4).map(|_| rx.recv_timeout(Duration::from_secs(20)).expect("a sample")).collect();
+        drop(s);
+        assert_eq!(got[0].1, 0.0, "the first sample has no rates");
+        for w in got.windows(2) {
+            assert!(w[1].1 > 0.0, "a span");
+            assert_eq!(w[1].1, w[1].0 - w[0].0, "the span is the time since the sample before");
+        }
     }
 
     /// The refresh request the sampler starts with is taken by the first sample, not left over to

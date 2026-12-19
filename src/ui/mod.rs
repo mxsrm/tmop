@@ -599,10 +599,10 @@ pub struct App {
     last_seq: u64,
     last_sample_at: Instant,
     /// When the sample last taken was taken, on the rates' clock (`Snapshot::rate_secs`): App
-    /// history counts each sample as long as it really was since the one before (#201).
+    /// history counts a sample over the time since the last one this window saw ([`app_span`]).
     last_sample_t: Option<f64>,
     /// The interval the sampler was last given (slower while hidden in the tray; see
-    /// [`App::set_sample_interval`]); App history counts a sample without a time as that long.
+    /// [`App::set_sample_interval`]); sizes the Users trend.
     sample_interval: Option<Duration>,
     /// The power source, for "Turn on automatically on battery" (#194).
     battery: crate::lowpower::BatteryWatch,
@@ -746,8 +746,8 @@ impl App {
             font_list: settings_page::FontList::default(),
             last_seq: 0,
             last_sample_at: Instant::now(),
-            last_sample_t: None,
             sample_interval: None,
+            last_sample_t: None,
             battery,
             last_frame_at: Instant::now(),
             paced: true,
@@ -1462,7 +1462,7 @@ impl App {
                 self.pro.ring_stamps.take(hist, snap.seq, self.recorder.ring_capacity);
             }
             let interval = self.sample_interval.or_else(|| self.interval()).map(|d| d.as_secs_f64()).unwrap_or(1.0);
-            let dt = rate_span(snap.rate_secs, self.last_sample_t, interval);
+            let dt = app_span(snap.rate_secs, self.last_sample_t, snap.rate_span);
             self.last_sample_t = Some(snap.rate_secs);
             self.pro.inv.history.update(rows, dt);
             self.pro.inv.history.update_users(rows, interval, hist, snap.seq);
@@ -1678,14 +1678,16 @@ pub(crate) fn to_fahrenheit(c: f32) -> f32 {
     c * 9.0 / 5.0 + 32.0
 }
 
-/// How long App history counts a sample taken at `now` (`Snapshot::rate_secs`) after one taken
-/// at `before`: the time between them on the clock the per-process rates are timed by, so a
-/// rate times it is what moved. Not the history's sample times: they count a sleep, which on
-/// Linux and macOS the rates do not (#250). Without a previous sample, `interval`.
-fn rate_span(now: f64, before: Option<f64>, interval: f64) -> f64 {
-    match before {
+/// How long App history counts a sample taken at `now` (`Snapshot::rate_secs`): the time since
+/// the last sample this window saw (`seen`), on the clock the per-process rates are timed by, so
+/// the samples it missed count at the newest rate (#201). Not the history's sample times: they
+/// count a sleep, which on Linux and macOS the rates do not (#250). The first sample seen has no
+/// earlier one: it counts over `rate_span`, what its own rates cover (#284, rule 54), not the
+/// sampling interval.
+pub(crate) fn app_span(now: f64, seen: Option<f64>, rate_span: f64) -> f64 {
+    match seen {
         Some(b) if now > b => now - b,
-        _ => interval,
+        _ => rate_span,
     }
 }
 
@@ -1693,19 +1695,25 @@ fn rate_span(now: f64, before: Option<f64>, interval: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// #250: a process writing 10 MB/s over the awake second around an eight-hour sleep (on
-    /// Linux and macOS the rates' clock stops while asleep) is 10 MB in App history, not 288 GB.
+    /// #284 and #250: what App history counts a sample over.
     #[test]
-    fn app_history_counts_a_sample_by_the_rates_clock_not_the_sleep() {
-        let one = 1.0;
-        assert_eq!(rate_span(5.0, None, one), one, "the first sample");
-        assert_eq!(rate_span(6.0, Some(5.0), one), 1.0);
-        assert_eq!(rate_span(6.5, Some(5.0), 0.5), 1.5, "a sample the UI did not see counts too");
-        assert_eq!(rate_span(5.0, Some(5.0), one), one, "no time on the clock: the interval");
-        // Sampled every second; the history's times put 8 h between these two samples, the
-        // rates' clock 1 s.
-        let bytes = 10e6 * rate_span(11.0, Some(10.0), one);
-        assert_eq!(bytes, 10e6);
+    fn app_history_counts_a_sample_over_the_time_the_rates_cover() {
+        // The first sample seen: nothing when it is the sampler's first, else its own span.
+        assert_eq!(app_span(0.0, None, 0.0), 0.0, "the sampler's first sample");
+        assert_eq!(app_span(0.25, None, 0.25), 0.25, "the second one seen first: 250 ms, not the interval");
+        assert_eq!(app_span(5.25, None, 5.0), 5.0);
+        // Consecutive samples.
+        assert_eq!(app_span(6.0, Some(5.0), 1.0), 1.0);
+        // A missed sample counts too, at the newest rate.
+        assert_eq!(app_span(7.0, Some(5.0), 1.0), 2.0);
+        // The window blocked for 30 s at 1 s sampling: the whole time.
+        assert_eq!(app_span(40.0, Some(10.0), 1.0), 30.0);
+        // Time not moving forward: what the rates cover.
+        assert_eq!(app_span(5.0, Some(5.0), 1.0), 1.0);
+        assert_eq!(app_span(4.0, Some(5.0), 1.0), 1.0);
+        // #250: 10 MB/s over the awake second around an eight-hour sleep (the rates' clock stops
+        // while asleep on Linux and macOS) is 10 MB, not 288 GB.
+        assert_eq!(10e6 * app_span(11.0, Some(10.0), 1.0), 10e6);
     }
 
     #[test]
